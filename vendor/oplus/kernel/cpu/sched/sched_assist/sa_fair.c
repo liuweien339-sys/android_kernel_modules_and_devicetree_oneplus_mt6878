@@ -967,7 +967,8 @@ inline void oplus_check_preempt_wakeup(struct rq *rq, struct task_struct *p, boo
 
 	/* ux can preempt un-ux */
 	if (wake_ux && !curr_ux) {
-		*preempt = true;
+		resched_curr(rq);
+		*nopreempt = true;
 		return;
 	}
 
@@ -983,7 +984,8 @@ inline void oplus_check_preempt_wakeup(struct rq *rq, struct task_struct *p, boo
 	if (!IS_ERR_OR_NULL(ots) && !oplus_rbnode_empty(&ots->ux_entry)) {
 		/* account_ux_runtime(rq, curr); */
 		if (need_wakeup_preempt(orq, ots)) {
-			*preempt = true;
+			resched_curr(rq);
+			*nopreempt = true;
 		} else {
 			*nopreempt = true;
 		}
@@ -1275,6 +1277,9 @@ void android_rvh_check_preempt_wakeup_handler(void *unused, struct rq *rq, struc
 	int wake_flags, struct sched_entity *se, struct sched_entity *pse, int next_buddy_marked, unsigned int granularity)
 {
 	oplus_check_preempt_wakeup(rq, p, preempt, nopreempt);
+	if (oplus_lazy_check_preempt_wakeup_hook) {
+		oplus_lazy_check_preempt_wakeup_hook(rq, p, preempt, nopreempt);
+	}
 }
 
 #ifndef CONFIG_OPLUS_SYSTEM_KERNEL_QCOM

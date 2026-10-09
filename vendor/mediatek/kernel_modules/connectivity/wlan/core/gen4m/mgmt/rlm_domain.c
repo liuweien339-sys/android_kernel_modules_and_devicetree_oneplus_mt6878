@@ -28,6 +28,64 @@
 
 #ifdef OPLUS_FEATURE_WIFI_POWER
 #include <soc/oplus/system/oplus_project.h>
+
+typedef struct {
+	unsigned int prjName;
+	const int *pcbVersions;
+	unsigned int prjOverride;
+} OPLUS_KOF_PRJ_OVERRIDE_CFG;
+
+static const int kof_pcb_ver_26871_ddr5[] = { 16, 41, -1 };
+static const OPLUS_KOF_PRJ_OVERRIDE_CFG kof_prj_override_list[] = {
+	{ 26871, kof_pcb_ver_26871_ddr5, 2687101 },
+};
+
+static int is_kof_pcb_matched(unsigned int pcb_ver, const int *pcb_list)
+{
+	int i = 0;
+
+	if (pcb_list == NULL)
+		return 0;
+
+	for (i = 0; pcb_list[i] >= 0; i++) {
+		if (pcb_ver == (unsigned int)pcb_list[i])
+			return 1;
+	}
+
+	return 0;
+}
+
+static unsigned int kofPrjNameOverride(unsigned int project)
+{
+	const OPLUS_KOF_PRJ_OVERRIDE_CFG *cfg = NULL;
+	unsigned int pcb_ver = 0;
+	int i = 0;
+
+	pcb_ver = get_PCB_Version();
+
+	for (i = 0; i < (int)(sizeof(kof_prj_override_list) /
+			sizeof(kof_prj_override_list[0])); i++) {
+		cfg = &kof_prj_override_list[i];
+		if (project != cfg->prjName)
+			continue;
+
+		DBGLOG(RLM, INFO, "kof: match prjName=%u\n", cfg->prjName);
+
+		if (is_kof_pcb_matched(pcb_ver, cfg->pcbVersions)) {
+			DBGLOG(RLM, INFO,
+				"kof: override project %u -> %u, pcb=%u\n",
+				project, cfg->prjOverride, pcb_ver);
+			return cfg->prjOverride;
+		}
+
+		DBGLOG(RLM, INFO,
+			"kof: pcb=%u not in list, keep project=%u\n",
+			pcb_ver, project);
+		return project;
+	}
+
+	return project;
+}
 #endif /* OPLUS_FEATURE_WIFI_POWER */
 
 //#ifdef OPLUS_BUG_COMPATIBILITY
@@ -1613,6 +1671,7 @@ struct oplus_country_pwr_limit g_oplusCountryPwrLimit[] = {
     {26841, sizeof(g_rRlmPowerLimitConfiguration_26841)/sizeof(g_rRlmPowerLimitConfiguration_26841[0]), g_rRlmPowerLimitConfiguration_26841},
     {26851, sizeof(g_rRlmPowerLimitConfiguration_26851)/sizeof(g_rRlmPowerLimitConfiguration_26851[0]), g_rRlmPowerLimitConfiguration_26851},
     {26871, sizeof(g_rRlmPowerLimitConfiguration_26871)/sizeof(g_rRlmPowerLimitConfiguration_26871[0]), g_rRlmPowerLimitConfiguration_26871},
+    {2687101, sizeof(g_rRlmPowerLimitConfiguration_26871_ddr5)/sizeof(g_rRlmPowerLimitConfiguration_26871_ddr5[0]), g_rRlmPowerLimitConfiguration_26871_ddr5},
     {25612, sizeof(g_rRlmPowerLimitConfiguration_25612)/sizeof(g_rRlmPowerLimitConfiguration_25612[0]), g_rRlmPowerLimitConfiguration_25612},
     {24774, sizeof(g_rRlmPowerLimitConfiguration_24774)/sizeof(g_rRlmPowerLimitConfiguration_24774[0]), g_rRlmPowerLimitConfiguration_24774},
     {24716, sizeof(g_rRlmPowerLimitConfiguration_24716)/sizeof(g_rRlmPowerLimitConfiguration_24716[0]), g_rRlmPowerLimitConfiguration_24716},
@@ -1681,6 +1740,7 @@ struct oplus_country_pwr_limit_he g_oplusCountryPwrLimitHe[] = {
     {26841, sizeof(g_rRlmPowerLimitConfigurationHE_26841)/sizeof(g_rRlmPowerLimitConfigurationHE_26841[0]), g_rRlmPowerLimitConfigurationHE_26841},
     {26851, sizeof(g_rRlmPowerLimitConfigurationHE_26851)/sizeof(g_rRlmPowerLimitConfigurationHE_26851[0]), g_rRlmPowerLimitConfigurationHE_26851},
     {26871, sizeof(g_rRlmPowerLimitConfigurationHE_26871)/sizeof(g_rRlmPowerLimitConfigurationHE_26871[0]), g_rRlmPowerLimitConfigurationHE_26871},
+    {2687101, sizeof(g_rRlmPowerLimitConfigurationHE_26871_ddr5)/sizeof(g_rRlmPowerLimitConfigurationHE_26871_ddr5[0]), g_rRlmPowerLimitConfigurationHE_26871_ddr5},
     {25612, sizeof(g_rRlmPowerLimitConfigurationHE_25612)/sizeof(g_rRlmPowerLimitConfigurationHE_25612[0]), g_rRlmPowerLimitConfigurationHE_25612},
     {24774, sizeof(g_rRlmPowerLimitConfigurationHE_24774)/sizeof(g_rRlmPowerLimitConfigurationHE_24774[0]), g_rRlmPowerLimitConfigurationHE_24774},
     {24716, sizeof(g_rRlmPowerLimitConfigurationHE_24716)/sizeof(g_rRlmPowerLimitConfigurationHE_24716[0]), g_rRlmPowerLimitConfigurationHE_24716},
@@ -1816,6 +1876,7 @@ struct oplus_country_pwr_limit_default g_oplusCountryPwrLimitDefault[] = {
     {26841, sizeof(g_rRlmPowerLimitDefault_26841)/sizeof(g_rRlmPowerLimitDefault_26841[0]), g_rRlmPowerLimitDefault_26841},
     {26851, sizeof(g_rRlmPowerLimitDefault_26851)/sizeof(g_rRlmPowerLimitDefault_26851[0]), g_rRlmPowerLimitDefault_26851},
     {26871, sizeof(g_rRlmPowerLimitDefault_26871)/sizeof(g_rRlmPowerLimitDefault_26871[0]), g_rRlmPowerLimitDefault_26871},
+    {2687101, sizeof(g_rRlmPowerLimitDefault_26871_ddr5)/sizeof(g_rRlmPowerLimitDefault_26871_ddr5[0]), g_rRlmPowerLimitDefault_26871_ddr5},
     {25612, sizeof(g_rRlmPowerLimitDefault_25612)/sizeof(g_rRlmPowerLimitDefault_25612[0]), g_rRlmPowerLimitDefault_25612},
     {24774, sizeof(g_rRlmPowerLimitDefault_24774)/sizeof(g_rRlmPowerLimitDefault_24774[0]), g_rRlmPowerLimitDefault_24774},
     {24716, sizeof(g_rRlmPowerLimitDefault_24716)/sizeof(g_rRlmPowerLimitDefault_24716[0]), g_rRlmPowerLimitDefault_24716},
@@ -4082,7 +4143,7 @@ void rlmDomainCheckCountryPowerLimitTable(struct ADAPTER *prAdapter)
 
 	int u4PrjName;
 	u4PrjName = get_project();
-
+	u4PrjName = kofPrjNameOverride(u4PrjName);
 	for (i = 0; i < sizeof(g_oplusCountryPwrLimit)/sizeof(g_oplusCountryPwrLimit[0]); i++) {
 		if (u4PrjName == g_oplusCountryPwrLimit[i].project) {
 			PwrLmtConf = g_oplusCountryPwrLimit[i].pwrLimitTable;
@@ -4334,7 +4395,7 @@ void txPwrCtrlCfgCountryDefaultTableInit(struct ADAPTER *prAdapter)
 
 	int u4PrjName;
 	u4PrjName = get_project();
-
+	u4PrjName = kofPrjNameOverride(u4PrjName);
 	for (i = 0; i < sizeof(g_oplusCountryPwrLimitDefault)/sizeof(g_oplusCountryPwrLimitDefault[0]); i++) {
 		if (u4PrjName == g_oplusCountryPwrLimitDefault[i].project) {
 			g_prOplusCountryPwrLimitDefault = g_oplusCountryPwrLimitDefault[i].pwrLimitTableDefault;
@@ -4385,6 +4446,7 @@ uint16_t rlmDomainPwrLimitDefaultTableDecision(struct ADAPTER *prAdapter,
 	}
 #if (CFG_SUPPORT_WIFI_6G == 1)
 	u4PrjName = get_project();
+	u4PrjName = kofPrjNameOverride(u4PrjName);
 #if (CFG_SUPPORT_WIFI_6G_PWR_MODE == 1)
 	DBGLOG(RLM, INFO, "Country 6G Power mode[%d]\n", rlmDomainPwrLmt6GPwrModeGet(prAdapter));
 	if (rlmDomainPwrLmt6GPwrModeGet(prAdapter) == PWR_MODE_6G_VLP) {
@@ -5735,6 +5797,7 @@ void rlmDomainBuildCmdByConfigTable(struct ADAPTER *prAdapter,
 
 #ifdef OPLUS_FEATURE_WIFI_POWER
 	u4PrjName = get_project();
+	u4PrjName = kofPrjNameOverride(u4PrjName);
 	for (i = 0; i < sizeof(g_oplusCountryPwrLimit)/sizeof(g_oplusCountryPwrLimit[0]); i++) {
 		if (u4PrjName == g_oplusCountryPwrLimit[i].project) {
 			prPwrLmtConf = g_oplusCountryPwrLimit[i].pwrLimitTable;

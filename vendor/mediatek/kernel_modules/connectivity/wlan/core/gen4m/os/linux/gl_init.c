@@ -87,6 +87,10 @@
 #include "conn_dbg.h"
 #endif
 
+#ifdef OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT
+#include "oplus_wifi_rx_return_task.h"
+#endif /* OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT */
+
 /*******************************************************************************
  *                              C O N S T A N T S
  *******************************************************************************
@@ -651,6 +655,33 @@ int CFG80211_Resume(struct wiphy *wiphy)
  *                           P R I V A T E   D A T A
  *******************************************************************************
  */
+
+ #if KERNEL_VERSION(5, 1, 0) <= CFG80211_VERSION_CODE
+ uint32_t mtk_akm_suites[] = {
+ 	SWAP32(RSN_AKM_SUITE_802_1X),
+ 	SWAP32(RSN_AKM_SUITE_PSK),
+ #if CFG_SUPPORT_WPA3
+ 	SWAP32(RSN_AKM_SUITE_SAE),
+ 	SWAP32(RSN_AKM_SUITE_OWE),
+	SWAP32(RSN_AKM_SUITE_SAE_EXT_KEY),
+#if CFG_SUPPORT_802_11R
+	SWAP32(RSN_AKM_SUITE_FT_OVER_SAE),
+	SWAP32(RSN_AKM_SUITE_FT_SAE_EXT_KEY),
+#endif
+ #endif
+	SWAP32(RSN_AKM_SUITE_8021X_SUITE_B),
+	SWAP32(RSN_AKM_SUITE_8021X_SUITE_B_192),
+ 	SWAP32(RSN_AKM_SUITE_802_1X_SHA256),
+#if (CFG_SUPPORT_FILS_SK_OFFLOAD == 1)
+	SWAP32(RSN_AKM_SUITE_FILS_SHA256),
+	SWAP32(RSN_AKM_SUITE_FILS_SHA384),
+#endif
+	SWAP32(RSN_AKM_SUITE_OSEN),
+#if CFG_SUPPORT_DPP
+	SWAP32(RSN_AKM_SUITE_DPP),
+#endif
+ };
+#endif
 
 #if KERNEL_VERSION(5, 8, 0) <= CFG80211_VERSION_CODE
 	#define CHAN2G(_channel, _freq, _flags)		\
@@ -4275,6 +4306,8 @@ static void wlanCreateWirelessDevice(void)
 	prWiphy->features |= NL80211_FEATURE_DS_PARAM_SET_IE_IN_PROBES;
 	prWiphy->features |= NL80211_FEATURE_QUIET;
 #endif
+	prWiphy->akm_suites = (const u32 *)mtk_akm_suites;
+	prWiphy->n_akm_suites = ARRAY_SIZE(mtk_akm_suites);
 
 	if (wiphy_register(prWiphy) < 0) {
 		DBGLOG(INIT, ERROR, "wiphy_register error\n");
@@ -7238,6 +7271,10 @@ int32_t wlanOnAtReset(void)
 		 */
 		glTxRxInit(prGlueInfo);
 
+#ifdef OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT
+		oplusInitRxRfbReturnTask(prAdapter);
+#endif /* OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT */
+
 		rStatus = glBusSetIrq(prDev, NULL, prGlueInfo);
 		if (rStatus != WLAN_STATUS_SUCCESS) {
 			DBGLOG(INIT, ERROR, "Set IRQ error\n");
@@ -7503,6 +7540,10 @@ static int32_t wlanProbe(void *pvData, void *pvDriverData)
 		 * we need to make sure that rx is ready before it
 		 */
 		glTxRxInit(prGlueInfo);
+
+#ifdef OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT
+		oplusInitRxRfbReturnTask(prAdapter);
+#endif /* OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT */
 
 		i4Status = glBusSetIrq(prWdev->netdev, NULL, prGlueInfo);
 

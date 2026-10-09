@@ -433,6 +433,7 @@
 					OPLUS_IC_FUNC_CP_SET_ADC_ENABLE
 					OPLUS_IC_FUNC_CP_WATCHDOG_ENABLE
 					OPLUS_IC_FUNC_CP_SET_UCP_DISABLE
+					OPLUS_IC_FUNC_CP_SET_SSTIMEOUT_UCP_ENABLE
 				>;
 				virqs = <
 					OPLUS_IC_VIRQ_ERR
@@ -490,6 +491,9 @@
 	};
 };
 
+&mt6375_chg {
+	support_icl_optimization;
+};
 
 &i2c7 {
     status = "okay";
@@ -509,6 +513,8 @@
 };
 
 &lk_charger {
+	support_chg_time_cnt;
+	support_icl_optimization;
 	en_vol_ctrl_vibrate = <3200>;
 	is_support_mt6375;
 	support_tuv_authentication;
@@ -594,6 +600,9 @@
 		compatible = "oplus,mms_gauge";
 		oplus,gauge_ic = <&oplus_virtual_gauge>;
 		oplus,topic-update-interval = <10000>;
+		oplus,fcl_support;
+		oplus,fcl_index = <1>;
+		oplus,vb_offset = <0>;
 
 		oplus_virtual_gauge: oplus,virtual_gauge {
 			compatible = "oplus,virtual_gauge";
@@ -712,6 +721,8 @@
 		oplus,gauge_stuck_threshold = <15>;
 		oplus,gauge_stuck_time = <50>;
 		oplus,eco_region_list = /bits/ 8 <0x00>;
+
+		oplus_spec,batt_full_time = <300>;
 	};
 
 	oplus_monitor: oplus,monitor {
@@ -820,6 +831,7 @@
 	oplus_chg_plc: oplus,plc_charge {
 		compatible = "oplus,plc_charge";
 		oplus,plc_soc = <90>;
+		oplus,plc_support_timeout;
 		oplus,plc_strategy-data = <&buck_simple_strategy>;
 		oplus,plc_strategy-names = "default";
 

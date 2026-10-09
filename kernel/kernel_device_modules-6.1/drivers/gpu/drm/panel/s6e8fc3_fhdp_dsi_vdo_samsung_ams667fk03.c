@@ -50,6 +50,7 @@ struct lcm {
 	int error;
 };
 
+extern unsigned int cabc_true_mode;
 extern unsigned int oplus_display_brightness;
 extern unsigned int oplus_max_normal_brightness;
 extern unsigned long seed_mode;
@@ -1176,7 +1177,7 @@ static int lcm_probe(struct mipi_dsi_device *dsi)
 	oplus_max_normal_brightness = MAX_NORMAL_BRIGHTNESS;
 	oplus_ofp_init(dev);
 
-
+	cabc_true_mode = 0;
 	pr_info("[LCM] %s- lcm, samsung2048, END\n", __func__);
 
 

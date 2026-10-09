@@ -13,6 +13,7 @@
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <linux/pm_runtime.h>
+#include <linux/reboot.h>
 
 #if IS_ENABLED(CONFIG_MTK_FLASHLIGHT)
 #include "flashlight-core.h"
@@ -1026,6 +1027,21 @@ err_node_put:
 	return -EINVAL;
 }
 
+static int flash_notify_sys(struct notifier_block *this, unsigned long code, void* unused)
+{
+	if (code == SYS_DOWN || code == SYS_HALT || code == SYS_POWER_OFF) {
+		aw36515_2led_iwcp_enable_ctrl(aw36515_2led_iwcp_flash_data, AW36515_2LED_IWCP_LED0, false);
+		pr_info("[%s] iwcp system is power off or power down and flash led is need to be closed\n", __func__);
+	} else {
+		pr_info("[%s] iwcp non-poweroff event and skip disabling flash\n", __func__);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block flash_notifier = {
+	.notifier_call = flash_notify_sys,
+};
+
 static int aw36515_2led_iwcp_probe(struct i2c_client *client,
 			const struct i2c_device_id *devid)
 {
@@ -1102,6 +1118,12 @@ static int aw36515_2led_iwcp_probe(struct i2c_client *client,
 	rval = aw36515_2led_iwcp_subdev_init(flash, AW36515_2LED_IWCP_LED1, "aw36515_2led_iwcp-led1");
 	if (rval < 0)
 		return rval;
+
+	rval = register_reboot_notifier(&flash_notifier);
+	if (rval < 0) {
+		pr_err("[%s] cannot register reboot notifier\n", __func__);
+		return rval;
+	}
 
 	pm_runtime_enable(flash->dev);
 

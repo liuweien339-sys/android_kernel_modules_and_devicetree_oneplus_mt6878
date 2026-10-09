@@ -7,6 +7,7 @@
 #define _OPLUS_SWITCHING_H_
 
 #include <linux/i2c.h>
+#include <linux/kconfig.h>
 #include <linux/power_supply.h>
 #include <oplus_mms.h>
 
@@ -56,11 +57,14 @@ enum switch_topic_item {
 	SWITCH_ITEM_HW_ENABLE_STATUS,
 	SWITCH_ITEM_ERR_NOTIFY,
 };
+int oplus_chg_parallel_support(void);
+
 #if IS_ENABLED(CONFIG_OPLUS_CHG_PARALLEL)
 int oplus_parallel_chg_mos_test(struct oplus_mms *topic);
 #else
 static inline int oplus_parallel_chg_mos_test(struct oplus_mms *topic)
 {
+	(void)topic;
 	return 0;
 }
 #endif

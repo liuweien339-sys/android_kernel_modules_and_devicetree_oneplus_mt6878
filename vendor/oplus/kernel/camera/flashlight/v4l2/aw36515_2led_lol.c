@@ -1030,13 +1030,11 @@ err_node_put:
 static int flash_notify_sys(struct notifier_block *this, unsigned long code, void* unused)
 {
 	if (code == SYS_DOWN || code == SYS_HALT || code == SYS_POWER_OFF) {
-			aw36515_2led_lol_enable_ctrl(aw36515_2led_lol_flash_data, AW36515_2LED_LOL_LED0, false);
-			pr_info("[%s] system is power off or power down and flash led is need to be closed\n",
-				__func__);
-		} else {
-			pr_info("[%s] lol_i2c_client is NULL, skip disabling flash\n",
-				__func__);
-		}
+		aw36515_2led_lol_enable_ctrl(aw36515_2led_lol_flash_data, AW36515_2LED_LOL_LED0, false);
+		pr_info("[%s] system is power off or power down and flash led is need to be closed\n", __func__);
+	} else {
+		pr_info("[%s] lol_i2c_client is NULL, skip disabling flash\n", __func__);
+	}
 	return NOTIFY_DONE;
 }
 

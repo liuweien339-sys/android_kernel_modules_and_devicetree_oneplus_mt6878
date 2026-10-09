@@ -39,6 +39,10 @@
 
 #include "locking_main.h"
 
+
+extern void (*oplus_lazy_check_preempt_wakeup_hook)(struct rq *rq,
+	struct task_struct *p, bool *preempt, bool *nopreempt);
+
 #define REGISTER_TRACE(vendor_hook, handler, data, err)	\
 do {								\
 	ret = register_trace_##vendor_hook(handler, data);				\
@@ -56,11 +60,16 @@ noinline int tracing_mark_write(const char *buf)
 
 static DEFINE_PER_CPU(int, prev_locking_state);
 static DEFINE_PER_CPU(int, prev_locking_depth);
+static DEFINE_PER_CPU(int, prev_preempt_flag);
 
 #define LK_STATE_UNLOCK  (0)
 #define LK_STATE_LOCK    (1)
 #define LK_STATE_INVALID (2)
 #define LK_TICK_HIT_MAX  (2)
+
+#define LK_KTHREAD_LAZY_TICK_MAX (2)
+#define LK_USER_LAZY_TICK_MAX    (2)
+
 void locking_state_systrace_c(unsigned int cpu, struct task_struct *p)
 {
 	struct oplus_task_struct *ots;
@@ -102,6 +111,12 @@ void locking_state_systrace_c(unsigned int cpu, struct task_struct *p)
 static inline bool task_inlock(struct oplus_task_struct *ots)
 {
 	return ots->locking_start_time > 0;
+}
+
+static inline int lazy_resched_tick_limit(const struct task_struct *tsk)
+{
+	return (tsk->flags & PF_KTHREAD) ?
+		LK_KTHREAD_LAZY_TICK_MAX : LK_USER_LAZY_TICK_MAX;
 }
 
 void locking_tick_hit(struct task_struct *prev, struct task_struct *next)
@@ -267,7 +282,7 @@ void replace_next_task_fair_locking(struct rq *rq, struct task_struct **p,
 		key_se = &key_task->se;
 
 		if (!test_task_is_fair(key_task) || !task_inlock(key_ots)
-			|| (key_task->flags & PF_EXITING) || unlikely(!key_se) || test_task_ux(key_task)) {
+			|| unlikely(!key_se) || test_task_ux(key_task)) {
 			list_del_init(&key_ots->locking_entry);
 			orq->rq_locking_task--;
 			put_task_struct(key_task);
@@ -320,8 +335,43 @@ void check_preempt_tick_locking(struct task_struct *p,
 		ots->locking_start_time = 0;
 }
 
+static void check_lazy_preempt_tick(struct rq *rq)
+{
+	struct task_struct *curr_task = rq->curr;
+	struct oplus_task_struct *ots;
+	int lazy_tick_count;
+
+	if (unlikely(!locking_opt_enable(LK_LAZY_PREEMPTION_ENABLE)))
+		return;
+
+	if (rt_prio(curr_task->prio) || curr_task == rq->idle)
+		return;
+
+	ots = get_oplus_task_struct(curr_task);
+	if (IS_ERR_OR_NULL(ots))
+		return;
+
+	if (!test_bit(NEED_RESCHED_LAZY_BIT, &ots->lkinfo.state_flags))
+		return;
+
+	lazy_tick_count = atomic_inc_return(&ots->lkinfo.lazy_resched_tick_count);
+	if (lazy_tick_count < lazy_resched_tick_limit(curr_task))
+		return;
+
+	clear_bit(NEED_RESCHED_LAZY_BIT, &ots->lkinfo.state_flags);
+	atomic_set(&ots->lkinfo.lazy_resched_tick_count, 0);
+	set_tsk_need_resched(curr_task);
+	set_preempt_need_resched();
+}
+
+static void locking_android_vh_scheduler_tick(struct rq *rq)
+{
+	check_lazy_preempt_tick(rq);
+}
+
+
 void check_preempt_wakeup_locking(struct rq *rq, struct task_struct *p,
-		bool *preempt, bool *nopreempt, bool *waker_hold_lock)
+	bool *preempt, bool *nopreempt, bool *waker_hold_lock)
 {
 	struct task_struct *curr;
 	struct oplus_task_struct *ots;
@@ -534,6 +584,149 @@ static void android_vh_alter_rwsem_list_add_handler(void *unused, struct rwsem_w
 	update_locking_time(jiffies, false);
 }
 
+
+void preempt_flag_systrace_c(unsigned int cpu, struct task_struct *p)
+{
+	struct oplus_task_struct *ots;
+	int preempt_flag = 0;
+	bool has_need_resched = false;
+	bool has_need_resched_lazy = false;
+
+	if (!p)
+		return;
+
+	ots = get_oplus_task_struct(p);
+
+	if (test_ti_thread_flag(task_thread_info(p), TIF_NEED_RESCHED)) {
+		has_need_resched = true;
+	}
+
+	if (!IS_ERR_OR_NULL(ots)) {
+		if (test_bit(NEED_RESCHED_LAZY_BIT, &ots->lkinfo.state_flags)) {
+			has_need_resched_lazy = true;
+		}
+	}
+
+	 if (!has_need_resched && has_need_resched_lazy) {
+		preempt_flag = 2;
+	}
+
+	if (per_cpu(prev_preempt_flag, cpu) != preempt_flag) {
+		char buf[256];
+
+		snprintf(buf, sizeof(buf), "C|9999|Cpu%d_preempt_flag|%d\n",
+				cpu, preempt_flag);
+		tracing_mark_write(buf);
+		per_cpu(prev_preempt_flag, cpu) = preempt_flag;
+	}
+}
+
+int test_task_lazy_resched(struct task_struct *tsk)
+{
+	struct oplus_task_struct *ots = get_oplus_task_struct(tsk);
+
+	if (!IS_ERR_OR_NULL(ots)) {
+		return !!test_bit(NEED_RESCHED_LAZY_BIT, &ots->lkinfo.state_flags);
+	}
+
+	return 0;
+}
+
+static inline bool is_percpu_kthread_wakee(struct task_struct *p)
+{
+	return (p->flags & PF_KTHREAD) && is_per_cpu_kthread(p);
+}
+
+void lazy_check_preempt_wakeup_fair_handler(struct rq *rq, struct task_struct *p,
+					    bool *preempt, bool *nopreempt)
+{
+	if (!locking_opt_enable(LK_LAZY_PREEMPTION_ENABLE))
+		return;
+
+	if (*nopreempt && !*preempt)
+		return;
+
+	if (!is_percpu_kthread_wakee(p))
+		return;
+
+	resched_curr(rq);
+	*preempt = false;
+	*nopreempt = true;
+}
+
+static void android_vh_resched_curr_lazy(void *unused, struct rq *rq, bool *skip_preempt)
+{
+	struct task_struct *curr = rq->curr;
+	struct oplus_task_struct *ots = get_oplus_task_struct(curr);
+
+	if(!locking_opt_enable(LK_LAZY_PREEMPTION_ENABLE)) {
+		return;
+	}
+
+	if (!IS_ERR_OR_NULL(ots)) {
+		if(is_idle_task(curr)) {
+			*skip_preempt = false;
+		} else {
+			if (!test_bit(NEED_RESCHED_LAZY_BIT, &ots->lkinfo.state_flags)) {
+				atomic_set(&ots->lkinfo.lazy_resched_tick_count, 0);
+			}
+			set_bit(NEED_RESCHED_LAZY_BIT, &ots->lkinfo.state_flags);
+			*skip_preempt = true;
+		}
+	}
+}
+
+static void android_vh_restore_curr_resched(void *unused, unsigned long *flags, int *lazy_flage)
+{
+	struct task_struct *tsk = current;
+
+	if(!(*flags & _TIF_WORK_MASK)) {
+		if(test_task_lazy_resched(tsk)) {
+			*lazy_flage = 1;
+		} else {
+			*lazy_flage = 0;
+		}
+	}
+}
+
+static void android_vh_clear_curr_lazy(void *unused, struct task_struct *tsk)
+{
+	struct oplus_task_struct *ots;
+	unsigned int cpu;
+
+	if (!tsk)
+		return;
+
+	ots = get_oplus_task_struct(tsk);
+	cpu = task_cpu(tsk);
+
+	if (lazy_debug_enable) {
+		preempt_flag_systrace_c(cpu, tsk);
+	}
+
+	if (!IS_ERR_OR_NULL(ots)) {
+		clear_bit(NEED_RESCHED_LAZY_BIT, &ots->lkinfo.state_flags);
+		atomic_set(&ots->lkinfo.lazy_resched_tick_count, 0);
+	}
+}
+
+void register_lazy_vendor_hooks(void)
+{
+	register_trace_android_vh_resched_curr_lazy(android_vh_resched_curr_lazy, NULL);
+	register_trace_android_vh_restore_curr_resched(android_vh_restore_curr_resched, NULL);
+	register_trace_android_vh_clear_curr_lazy(android_vh_clear_curr_lazy, NULL);
+	oplus_locking_scheduler_tick_hook = locking_android_vh_scheduler_tick;
+	oplus_lazy_check_preempt_wakeup_hook = lazy_check_preempt_wakeup_fair_handler;
+}
+
+void unregister_lazy_vendor_hooks(void)
+{
+	unregister_trace_android_vh_resched_curr_lazy(android_vh_resched_curr_lazy, NULL);
+	unregister_trace_android_vh_restore_curr_resched(android_vh_restore_curr_resched, NULL);
+	unregister_trace_android_vh_clear_curr_lazy(android_vh_clear_curr_lazy, NULL);
+	oplus_locking_scheduler_tick_hook = NULL;
+	oplus_lazy_check_preempt_wakeup_hook = NULL;
+}
 
 static int register_dstate_opt_vendor_hooks(void)
 {

@@ -584,6 +584,21 @@ bootargs_ext = "";
 		thread_full_boost_task = <1>;
 	};
 	//#endif
+	oplus_mm_config: oplus,mm_config {
+	compatible = "oplus,mm_osvelte-config";
+		ram-8g {
+			oplus_bsp_uxmem_opt {
+				page_pool_order0_mb = <128>;
+				page_pool_order1_mb = <8>;
+			};
+		};
+		ram-12g {
+			oplus_bsp_uxmem_opt {
+			page_pool_order0_mb = <128>;
+			page_pool_order1_mb = <8>;
+			};
+		};
+	};
 };
 
 &low_battery_throttling {

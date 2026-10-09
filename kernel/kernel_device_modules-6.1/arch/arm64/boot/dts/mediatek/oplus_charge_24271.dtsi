@@ -802,6 +802,7 @@
 
 		ocp_reg = <0xd>;
 		ovp_reg = <0x36>;/* vbat ovp 4.85v */
+		vbus_ovp_reg = /bits/ 8 <0x5A>;  /* vbus ovp: 10.5v */
 		vooc_vbus_ovp_reg = /bits/ 8 <0x64>;  /* vbus ovp: 11v */
 
 		oplus_spec,voocphy_dual_cp_support;
@@ -1341,6 +1342,8 @@
 
 		ocp_reg = <0xd>;
 		ovp_reg = <0x36>;/* vbat ovp 4.85v */
+		vbus_ovp_reg = /bits/ 8 <0x5A>;  /* vbus ovp: 10.5v */
+		vooc_vbus_ovp_reg = /bits/ 8 <0x64>;  /* vbus ovp: 11v */
 		oplus_sc8547_slave_cp: oplus,sc8547_slave_cp {
 			oplus,ic_type = <OPLUS_CHG_IC_CP>;
 			oplus,ic_index = <1>;

@@ -363,6 +363,13 @@ struct oplus_ntc_switch {
 };
 #endif
 
+#define AICL_POINT_INDEX_MAX 4
+struct aicl_threshold {
+	int vbat_thr;
+	int hw_aicl;
+	int sw_aicl;
+};
+
 struct mtk_charger {
 #ifdef OPLUS_FEATURE_CHG_BASIC
 	struct oplus_chg_ic_dev *ic_dev;
@@ -625,6 +632,8 @@ struct mtk_charger {
 	pd_msg_data pdo[PPS_PDO_MAX];
 	int cap_nr;
 	int sub_btb_valid_adc[OPLUS_SUB_BTB_MAX];
+	struct aicl_threshold aicl_thr_table[AICL_POINT_INDEX_MAX];
+	bool aicl_thr_table_init;
 #endif
 };
 

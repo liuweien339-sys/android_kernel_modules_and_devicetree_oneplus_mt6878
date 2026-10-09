@@ -128,7 +128,7 @@ int mtk_dma_heap_config_parse(struct device *dev, struct mtk_dma_heap_config *he
 
 const char **mtk_refill_heap_names(void);
 
-#if IS_ENABLED(CONFIG_MTK_IOMMU_DEBUG)
+#if IS_ENABLED(1)
 void heap_monitor_init(void);
 void heap_monitor_exit(void);
 ssize_t heap_monitor_proc_write(struct file *file, const char *buf,
@@ -145,6 +145,20 @@ void dmabuf_log_recycle(int heap_tag, u64 tm, u32 order, u32 pages_remove, u32 p
 void dmabuf_log_shrink(struct mtk_dmabuf_page_pool *pool, u64 tm, int freed, int scan);
 void dmabuf_log_pool_size(struct dma_heap *heap);
 void dmabuf_log_prefill(struct dma_heap *heap, u64 tm, int ret, u32 size);
+
+/* boost freq */
+bool mtk_dmabuf_boost_enable(void);
+unsigned int mtk_dmabuf_boost_size_min(void);
+unsigned int mtk_dmabuf_boost_size_max(void);
+unsigned int mtk_dmabuf_boost_frag_ratio(void);
+unsigned int mtk_dmabuf_boost_sched_min(void);
+unsigned int mtk_dmabuf_boost_sched_max(void);
+bool mtk_dmabuf_boost_lock_cores_enable(void);
+bool mtk_dmabuf_sync_timeout_record_enable(void);
+u64 mtk_dmabuf_get_sync_timeout_cnt_boost(void);
+u64 mtk_dmabuf_get_sync_timeout_cnt(void);
+void mtk_dmabuf_inc_sync_timeout_cnt_boost(void);
+void mtk_dmabuf_inc_sync_timeout_cnt(void);
 
 /* common function */
 static void __maybe_unused dmabuf_release_check(const struct dma_buf *dmabuf)

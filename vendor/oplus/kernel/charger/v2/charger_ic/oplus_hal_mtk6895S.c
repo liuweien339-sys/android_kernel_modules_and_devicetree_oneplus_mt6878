@@ -1087,6 +1087,31 @@ int mtk_charger_notifier(struct mtk_charger *info, int event)
 	return srcu_notifier_call_chain(&info->evt_nh, event, NULL);
 }
 
+static void oplus_parse_aicl_thr_table(struct mtk_charger *info, struct device_node *node)
+{
+	int rc = 0;
+
+	info->aicl_thr_table_init = false;
+	rc = of_property_count_elems_of_size(node, "oplus,aicl_thr_table", sizeof(u32));
+	if (rc >= 0) {
+		int length = rc;
+
+		if (length == AICL_POINT_INDEX_MAX * 3) {
+			rc = of_property_read_u32_array(node, "oplus,aicl_thr_table",
+				(u32 *)info->aicl_thr_table, length);
+			if (rc < 0) {
+				chg_err("read %s failed, rc=%d\n", "oplus,aicl_thr_table", rc);
+			} else {
+				info->aicl_thr_table_init = true;
+				chg_err("aicl_thr_table loaded from DT\n");
+			}
+		} else {
+			chg_err("Count %s invalid, rc=%d (expect %d)\n",
+				"oplus,aicl_thr_table", rc, AICL_POINT_INDEX_MAX * 3);
+		}
+	}
+}
+
 static void mtk_charger_parse_dt(struct mtk_charger *info,
 				struct device *dev)
 {
@@ -1528,6 +1553,8 @@ static void mtk_charger_parse_dt(struct mtk_charger *info,
 		info->cp_sub_btb_temp_share, info->support_adc_vin, info->cp_btb_temp_share);
 	if (info->support_adc_vin)
 		of_property_read_u32(np, "adc_vin_reg", &adc_vin_reg);
+
+	oplus_parse_aicl_thr_table(info, np);
 
 	chr_debug("%s:usbtemp dischg (configurable, reg, mask, enable, disable):(%d, %d, %d, %d, %d)\n",
 	          __func__, info->usbtemp_dischg_reg_configurable, info->usbtemp_dischg_reg_addr,
@@ -4177,6 +4204,8 @@ int psy_charger_set_property(struct power_supply *psy,
 			val->intval;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+		if (oplus_chg_get_fcs_support_flags() && !oplus_comm_get_boot_completed())
+			break;
 		if (oplus_chg_get_common_charge_icl_support_flags()) {
 			if (val->intval > 0) {
 				cancel_delayed_work_sync(&info->charger_suspend_recovery_work);
@@ -4878,6 +4907,8 @@ static int pd_tcp_notifier_call(struct notifier_block *pnb,
 		chg_info("pd type:%d. sink vbus %dmV %dmA type(0x%02X)\n",
 		         pinfo->pd_type, noti->vbus_state.mv, noti->vbus_state.ma, noti->vbus_state.type);
 		pinfo->power_role = POWER_ROLE_SINK;
+		if (oplus_chg_get_fcs_support_flags() && !oplus_comm_get_boot_completed())
+			break;
 		if (oplus_chg_get_common_charge_icl_support_flags() &&
 		    pinfo->pd_type != MTK_PD_CONNECT_NONE &&
 		    noti->vbus_state.ma <= SINK_SUSPEND_CURRENT) {
@@ -5259,6 +5290,18 @@ static int oplus_mt6375_check_charging_enable(struct mtk_charger *info)
 	return (power_path_en && enable);
 }
 
+static int oplus_chg_get_aicl_thr_index(struct mtk_charger *info, int vbatt)
+{
+	int index = 0;
+	for (index = 0; index < AICL_POINT_INDEX_MAX; index++) {
+		if (vbatt <= info->aicl_thr_table[index].vbat_thr)
+			break;
+	}
+	if (index >= AICL_POINT_INDEX_MAX - 1)
+		index = AICL_POINT_INDEX_MAX - 1;
+	return index;
+}
+
 static int oplus_mt6375_set_aicl_point(struct oplus_chg_ic_dev *ic_dev, int vbatt)
 {
 	int rc = 0;
@@ -5269,6 +5312,7 @@ static int oplus_mt6375_set_aicl_point(struct oplus_chg_ic_dev *ic_dev, int vbat
 	int aicl_point = AICL_POINT_VOL_9V;
 	int charger_type;
 	bool present = false;
+	int aicl_thr_index = 0;
 
 	if (!ic_dev) {
 		chg_err("set aicl_point fail, ic_dev is null\n");
@@ -5300,13 +5344,18 @@ static int oplus_mt6375_set_aicl_point(struct oplus_chg_ic_dev *ic_dev, int vbat
 			&& info->oplus_pd_sdp_svid)
 			hw_aicl_point = HW_AICL_POINT_VOL_6V_PHASE1;
 	} else {
-		if (hw_aicl_point == AICL_POINT_VOL_9V || hw_aicl_point == DUAL_BAT_AICL_POINT_VOL_9V ||
-		    hw_aicl_point == USB_HW_AICL_POINT || hw_aicl_point == HW_AICL_POINT_VOL_6V_PHASE1)
-			hw_aicl_point = HW_AICL_POINT_VOL_5V_PHASE1;
-		if (hw_aicl_point == HW_AICL_POINT_VOL_5V_PHASE1 && vbatt > AICL_POINT_VOL_5V)
-			hw_aicl_point = HW_AICL_POINT_VOL_5V_PHASE2;
-		else if (hw_aicl_point == HW_AICL_POINT_VOL_5V_PHASE2 && vbatt <= AICL_POINT_VOL_5V)
-			hw_aicl_point = HW_AICL_POINT_VOL_5V_PHASE1;
+		if (info->aicl_thr_table_init) {
+			aicl_thr_index = oplus_chg_get_aicl_thr_index(info, vbatt);
+			hw_aicl_point = info->aicl_thr_table[aicl_thr_index].hw_aicl;
+		} else {
+			if (hw_aicl_point == AICL_POINT_VOL_9V || hw_aicl_point == DUAL_BAT_AICL_POINT_VOL_9V ||
+				hw_aicl_point == USB_HW_AICL_POINT || hw_aicl_point == HW_AICL_POINT_VOL_6V_PHASE1)
+				hw_aicl_point = HW_AICL_POINT_VOL_5V_PHASE1;
+			if (hw_aicl_point == HW_AICL_POINT_VOL_5V_PHASE1 && vbatt > AICL_POINT_VOL_5V)
+				hw_aicl_point = HW_AICL_POINT_VOL_5V_PHASE2;
+			else if (hw_aicl_point == HW_AICL_POINT_VOL_5V_PHASE2 && vbatt <= AICL_POINT_VOL_5V)
+				hw_aicl_point = HW_AICL_POINT_VOL_5V_PHASE1;
+		}
 
 		mtk_chg_input_present(info->ic_dev, &present);
 		rc = mtk_chg_get_charger_type(info->ic_dev, &charger_type);
@@ -5434,6 +5483,7 @@ static int oplus_mt6375_input_current_limit_write(struct mtk_charger *info, int 
 	int charger_type;
 	bool present = false;
 	int max_pdo_current;
+	int aicl_thr_index = 0;
 
 	for (i = ARRAY_SIZE(usb_icl) - 1; i >= 0; i--) {
 		if (usb_icl[i] <= value)
@@ -5458,10 +5508,15 @@ static int oplus_mt6375_input_current_limit_write(struct mtk_charger *info, int 
 		    (chg_type == OPLUS_CHG_USB_TYPE_PD || chg_type == OPLUS_CHG_USB_TYPE_QC2)) {
 			aicl_point = aicl_point_temp;
 		} else {
-			if (batt_volt > AICL_POINT_VOL_5V)
-				aicl_point = SW_AICL_POINT_VOL_5V_PHASE2;
-			else
-				aicl_point = SW_AICL_POINT_VOL_5V_PHASE1;
+			if (info->aicl_thr_table_init) {
+				aicl_thr_index = oplus_chg_get_aicl_thr_index(info, batt_volt);
+				aicl_point = info->aicl_thr_table[aicl_thr_index].sw_aicl;
+			} else {
+				if (batt_volt > AICL_POINT_VOL_5V)
+					aicl_point = SW_AICL_POINT_VOL_5V_PHASE2;
+				else
+					aicl_point = SW_AICL_POINT_VOL_5V_PHASE1;
+			}
 		}
 	} else {
 		chg_info("gauge_topic is null, use default aicl_point 4500\n");
@@ -6698,18 +6753,26 @@ static int oplus_chg_set_pd_config_voocphy(struct mtk_charger *chip, int vol_mv)
 static int oplus_chg_set_pd_config(int vol_mv, int curr_ma)
 {
 	int rc = 0;
+	bool fcs_support = oplus_chg_get_fcs_support_flags() &&
+				    !oplus_comm_get_boot_completed();
 
-	oplus_suspend_charger(true);
+	if (!fcs_support)
+		oplus_suspend_charger(true);
+
 	rc = oplus_pdc_setup(&vol_mv, &curr_ma);
 	if (rc != TCPM_SUCCESS) {
 		chg_err("oplus_pdc_setup fail, rc=%d\n", rc);
 		rc = -EINVAL;
 		goto out;
 	}
-	msleep(PDQC_BOOST_DELAY_MS);
+
+	if (!fcs_support)
+		msleep(PDQC_BOOST_DELAY_MS);
+
 	chg_info("PD Default vbus_mv[%d], ibus_ma[%d]\n", vol_mv, curr_ma);
 out:
-	oplus_suspend_charger(false);
+	if (!fcs_support)
+		oplus_suspend_charger(false);
 
 	return rc;
 }
@@ -7374,6 +7437,18 @@ static int oplus_gauge_get_sub_btb_state(struct oplus_chg_ic_dev *ic_dev,
 	return 0;
 }
 
+static int oplus_gauge_get_fcl_volt(struct oplus_chg_ic_dev *ic_dev, int *vol_mv)
+{
+	if (ic_dev == NULL || vol_mv == NULL) {
+		chg_err("oplus_chg_ic_dev or vol_mv is NULL");
+		return -ENODEV;
+	}
+
+	*vol_mv = oplus_chg_get_vbat_pwr_vol() / 1000;
+
+	return 0;
+}
+
 static int oplus_chg_wls_boost_enable(struct oplus_chg_ic_dev *ic_dev, bool en)
 {
 	int rc;
@@ -7506,6 +7581,9 @@ static void *oplus_chg_mt6895_gauge_get_func(struct oplus_chg_ic_dev *ic_dev, en
 	case OPLUS_IC_FUNC_GAUGE_GET_SUB_BTB_CONNECT_STATE:
 		func = OPLUS_CHG_IC_FUNC_CHECK(OPLUS_IC_FUNC_GAUGE_GET_SUB_BTB_CONNECT_STATE,
 					       oplus_gauge_get_sub_btb_state);
+		break;
+	case OPLUS_IC_FUNC_GAUGE_GET_FCL_VOLT:
+		func = OPLUS_CHG_IC_FUNC_CHECK(OPLUS_IC_FUNC_GAUGE_GET_FCL_VOLT, oplus_gauge_get_fcl_volt);
 		break;
 	default:
 		chg_err("this func(=%d) is not supported\n", func_id);

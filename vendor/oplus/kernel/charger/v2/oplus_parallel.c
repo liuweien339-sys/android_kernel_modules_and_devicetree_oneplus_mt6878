@@ -172,7 +172,6 @@ struct oplus_parallel_chip {
 };
 
 struct oplus_parallel_chip *g_parallel_chip;
-static int oplus_chg_parallel_support(void);
 static int update_batt_info(struct oplus_parallel_chip *chip, bool update);
 
 __maybe_unused static bool
@@ -892,7 +891,7 @@ static void oplus_parallel_init(struct oplus_parallel_chip *chip)
 	chip->parallel_error_flag = 0;
 }
 
-static int oplus_chg_parallel_support(void)
+int oplus_chg_parallel_support(void)
 {
 	int type = NO_PARALLEL_TYPE;
 	int rc;

@@ -2695,3 +2695,16 @@ else
     ccflags-y += -Wframe-larger-than=2048
 endif
 
+#ifdef OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT
+ccflags-y += -DOPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT
+#endif /* OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT */
+
+#ifdef OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT
+OPLUS_WIFI_RX_RETURN_TASK += oplus_wifi_rx_return_task/oplus_wifi_rx_return_task.o
+#endif /* OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT */
+
+#ifdef OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT
+$(MODULE_NAME)-objs += $(OPLUS_WIFI_RX_RETURN_TASK)
+ccflags-y += -I$(KO_CODE_PATH)/oplus_wifi_rx_return_task
+#endif /* OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT */
+

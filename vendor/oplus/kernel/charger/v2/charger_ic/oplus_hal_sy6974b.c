@@ -188,6 +188,7 @@ struct sy6974b_chip {
 	struct tcpc_device *tcpc;
 	struct notifier_block pd_nb;
 	struct delayed_work fcc_rerun_work;
+	atomic_t last_suspend_en;
 };
 
 enum {
@@ -198,6 +199,12 @@ enum {
 	CHARGE_TYPE_VBUS_TYPE_UNKNOWN = 5,
 	CHARGE_TYPE_OCP,
 	CHARGE_TYPE_OTG,
+};
+
+enum {
+	SY6974B_REALLY_SUSPEND_SET = 0,
+	SY6974B_USBTEMP_DISCHG_SET,
+	SY6974B_HIZ_SET_MAX,
 };
 
 static struct regmap_config sy6974b_regmap_config = {
@@ -540,12 +547,6 @@ static void sy6974b_event_work(struct work_struct *work)
 
 	sy6974b_pluggable_event_work(chip, curr_pg, prev_pg);
 
-#ifdef CONFIG_OPLUS_CHARGER_MTK
-	if (chip->oplus_charger_type == POWER_SUPPLY_TYPE_USB_CDP)
-		oplus_chg_pullup_dp_set(true);
-	else
-		oplus_chg_pullup_dp_set(false);
-#endif
 	sy6974b_get_bc12(chip);
 	oplus_chg_ic_virq_trigger(chip->ic_dev, OPLUS_IC_VIRQ_PLUGIN);
 	return;
@@ -1149,12 +1150,18 @@ static void sy6974b_fcc_rerun_work(struct work_struct *work)
 
 static void sy6974b_suspend_charger_extern(struct sy6974b_chip *chip, bool en)
 {
+	bool was_suspended;
+
+	was_suspended = atomic_xchg(&chip->last_suspend_en, en);
+
 	if (en) {
 		schedule_delayed_work(&chip->event_work, msecs_to_jiffies(500));
 	} else {
-		msleep(100);
+		if (was_suspended)
+			msleep(100);
 		sy6974b_input_current_limit_without_aicl(chip, chip->charger_current_pre);
 	}
+
 	schedule_delayed_work(&chip->ibus_control_work, 0);
 }
 
@@ -1169,6 +1176,39 @@ static bool sy6974b_check_force_unsuspend_charger(struct sy6974b_chip *chip, boo
 	}
 }
 
+static int sy6974b_hiz_set(struct sy6974b_chip *chip, bool en, int type)
+{
+	int rc = 0;
+	bool target_en;
+	static int really_suspend_en = 0, usbtemp_dischg_en = 0;
+
+	if (!chip)
+		return -ENODEV;
+
+	if (type == SY6974B_REALLY_SUSPEND_SET) {
+		really_suspend_en = en ? 1 : 0;
+	} else {
+		usbtemp_dischg_en = en ? 1 : 0;
+	}
+
+	target_en = (really_suspend_en || usbtemp_dischg_en);
+
+	chg_info("type=%d, en=%d , status[suspend=%d, usbtemp=%d] -> target=%d\n",
+		 type, en, really_suspend_en, usbtemp_dischg_en, target_en);
+
+	if (target_en == sy6974b_check_really_suspend_charger(chip))
+		return rc;
+
+	rc = sy6974b_write_byte_mask(chip, REG00_SY6974B_ADDRESS,
+		REG00_SY6974B_SUSPEND_MODE_MASK,
+		target_en ? REG00_SY6974B_SUSPEND_MODE_ENABLE : REG00_SY6974B_SUSPEND_MODE_DISABLE);
+
+	if (rc < 0)
+		chg_err("Failed to set HIZ register, rc=%d\n", rc);
+
+	return rc;
+}
+
 static void sy6974b_really_suspend_charger(struct sy6974b_chip *chip, bool en)
 {
 	if (!chip || sy6974b_check_force_unsuspend_charger(chip, en)) {
@@ -1177,26 +1217,19 @@ static void sy6974b_really_suspend_charger(struct sy6974b_chip *chip, bool en)
 
 	chg_info("sy6974b_really_suspend_charger en:%d\n", en);
 
-	if (en == sy6974b_check_really_suspend_charger(chip))
-		return;
 #ifndef CONFIG_DISABLE_OPLUS_FUNCTION
 #ifdef CONFIG_OPLUS_CHARGER_MTK
 	if (get_boot_mode() != META_BOOT)
-		sy6974b_write_byte_mask(chip, REG00_SY6974B_ADDRESS,
-			REG00_SY6974B_SUSPEND_MODE_MASK,
-			en ? REG00_SY6974B_SUSPEND_MODE_ENABLE : REG00_SY6974B_SUSPEND_MODE_DISABLE);
+		sy6974b_hiz_set(chip, en, SY6974B_REALLY_SUSPEND_SET);
+
 	else
-		sy6974b_write_byte_mask(chip, REG00_SY6974B_ADDRESS,
-			REG00_SY6974B_SUSPEND_MODE_MASK, REG00_SY6974B_SUSPEND_MODE_DISABLE);
+		sy6974b_hiz_set(chip, false, SY6974B_REALLY_SUSPEND_SET);
 
 #else
 	if (!oplus_is_rf_ftm_mode())
-		sy6974b_write_byte_mask(chip, REG00_SY6974B_ADDRESS,
-			REG00_SY6974B_SUSPEND_MODE_MASK,
-			en ? REG00_SY6974B_SUSPEND_MODE_ENABLE : REG00_SY6974B_SUSPEND_MODE_DISABLE);
+		sy6974b_hiz_set(chip, en, SY6974B_REALLY_SUSPEND_SET);
 	else
-		sy6974b_write_byte_mask(chip, REG00_SY6974B_ADDRESS,
-			REG00_SY6974B_SUSPEND_MODE_MASK, REG00_SY6974B_SUSPEND_MODE_DISABLE);
+		sy6974b_hiz_set(chip, false, SY6974B_REALLY_SUSPEND_SET);
 #endif
 #endif
 	chip->suspend_check_cnt = FCC_VOTE_CHECK_DEF_VAL*2;
@@ -1239,13 +1272,20 @@ static int sy6974b_input_suspend(struct oplus_chg_ic_dev *ic_dev, bool suspend)
 {
 	int rc;
 	struct sy6974b_chip *chip = oplus_chg_ic_get_drvdata(ic_dev);
+	struct votable *charging_disable_votable;
 
 	if (suspend) {
 		rc = sy6974b_disable_charger(chip);
 		rc = sy6974b_suspend_charger_input(chip);
 	} else {
 		rc = sy6974b_unsuspend_charger_input(chip);
-		rc = sy6974b_enable_charger(chip);
+		charging_disable_votable = find_votable("WIRED_CHARGING_DISABLE");
+		if (!IS_ERR_OR_NULL(charging_disable_votable) &&
+		    get_effective_result(charging_disable_votable) > 0) {
+			chg_info("charging_disable votable is effective, skip enable_charger\n");
+		} else {
+			rc = sy6974b_enable_charger(chip);
+		}
 	}
 
 	chg_info("charger input %s, rc = %d\n", suspend ? "suspend" : "unsuspend", rc);
@@ -1650,9 +1690,7 @@ static int sy6974b_set_usbtemp_dischg_enable(struct oplus_chg_ic_dev *ic_dev, bo
 		}
 	}
 
-	rc = sy6974b_write_byte_mask(chip, REG00_SY6974B_ADDRESS,
-			REG00_SY6974B_SUSPEND_MODE_MASK,
-			en ? REG00_SY6974B_SUSPEND_MODE_ENABLE : REG00_SY6974B_SUSPEND_MODE_DISABLE);
+	rc = sy6974b_hiz_set(chip, en, SY6974B_USBTEMP_DISCHG_SET);
 	if (rc < 0) {
 		chg_err("sy6974b_write_byte_mask reg00 failed, rc=%d\n", rc);
 		return rc;
@@ -2681,6 +2719,7 @@ static void sy6974b_get_bc12(struct sy6974b_chip *chip)
 
 			#ifdef CONFIG_OPLUS_CHARGER_MTK
 			sy6974b_inform_charger_type(chip);
+			oplus_chg_pullup_dp_set(true);
 			#else
 			oplus_set_usb_props_type(chip->oplus_charger_type);
 			#endif
@@ -3075,6 +3114,7 @@ static int sy6974b_driver_probe(struct i2c_client *client,
 	chip->bc12_done = false;
 	chip->bc12_retried = 0;
 	chip->bc12_delay_cnt = 0;
+	atomic_set(&chip->last_suspend_en, 1);
 	sy6974b_reset_charger(chip);
 	sy6974b_hardware_init(chip);
 	oplus_chg_awake_init(chip);
@@ -3230,7 +3270,9 @@ static void sy6974b_shutdown(struct i2c_client *client)
 	 * signal is available.
 	 */
 	if (READ_ONCE(chip->vbus_present)) {
-		sy6974b_write_byte_mask(chip, HIZ_MODE_REG, HIZ_MODE_BIT, 0);
+		rc = sy6974b_write_byte_mask(chip, HIZ_MODE_REG, HIZ_MODE_BIT, 0);
+		if (rc < 0)
+			chg_err("sy6974b_write_byte_mask HIZ mode failed, rc = %d\n", rc);
 	} else {
 		/* once USBTEMP_HIGH and vbus is low*/
 		rc = sy6974b_read_byte_mask(chip, HIZ_MODE_REG, HIZ_MODE_BIT, &data);

@@ -6,7 +6,6 @@
 
 
 
-#define GAUGE_IC_NUM_MAX 2
 #define CALIB_TIME_STR_LEN 32
 
 #define PUSH_DELAY_MS 2000

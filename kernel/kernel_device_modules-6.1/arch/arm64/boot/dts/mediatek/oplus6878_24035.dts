@@ -524,6 +524,19 @@ bootargs_ext = "";
 			kcompressed {
 				feature-enable;
 			};
+			oplus_bsp_frr {
+				feature-enable;
+			};
+		};
+		ram-12g {
+			oplus_bsp_frr {
+				feature-enable;
+			};
+		};
+		ram-16g {
+			oplus_bsp_frr {
+				feature-enable;
+			};
 		};
 	};
 };

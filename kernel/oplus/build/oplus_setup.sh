@@ -3,11 +3,11 @@
 function init_build_environment() {
 
     export CHIPSET_COMPANY=MTK
-    export OPLUS_VND_BUILD_PLATFORM=MT6989
+    export OPLUS_VND_BUILD_PLATFORM=MT6878
     export BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
-    export DEFCONFIG_OVERLAYS=""
+    export DEFCONFIG_OVERLAYS="oplus6878.config"
     export KERNEL_VERSION=kernel-6.1
-    export OPLUS_PLATFORM_INFO=k6989v1_64
+    export OPLUS_PLATFORM_INFO=k6878v1_64
     export OPLUS_FEATURES=""
     export OPLUS_USE_JFROG_CACHE="false"
     export OPLUS_USE_BUILDBUDDY_REMOTE_BUILD="false"
@@ -41,7 +41,7 @@ function init_build_environment() {
     BIN="${ACKDIR}/prebuilts/kernel-build-tools/linux-x86/bin/"
     KERNEL_OUT=${ACKDIR}/out
     KRN_MGK=mgk_64_k61
-    KRN_PLATFORM=k6989v1_64
+    KRN_PLATFORM=k6878v1_64
     KLEAF_OBJ=${TOPDIR}/out_krn/target/product/${KRN_MGK}/obj/KLEAF_OBJ
     OUTPUT_BASE=${KLEAF_OBJ}/bazel/output_user_root/output_base
     DIST_DIR=${KLEAF_OBJ}/dist
@@ -56,8 +56,8 @@ function init_build_environment() {
     BUILD_TOOLS=device/mediatek/build/build/tools
     KERNEL_IMG=${TOPDIR}/kernel/bazel-bin/kernel_device_modules-${VERSION}/${KRN_MGK}_kernel_aarch64.${variants_type}
     MODULE_KO=${TOPDIR}/kernel/bazel-bin/kernel_device_modules-${VERSION}/${KRN_MGK}_customer_modules_install.${variants_type}
-    dtb_support_list="mt6989"
-    dtbo_support_list="k6989v1_64 oplus6989_22113 oplus6989_23011"
+    dtb_support_list="mt6878"
+    dtbo_support_list="k6878v1_64 oplus6878_26841 oplus6878_26871 oplus6878_26851"
     DWS_SRC=${TOPDIR}/vendor/mediatek/proprietary/tools/dct/dws/${dtb_support_list}
     STRIP="${TOPDIR}/prebuilts/clang/host/linux-x86/llvm-binutils-stable/llvm-strip"
     VENDOR_MODULES_DIR=${DIST_DIR}/kernel_device_modules-${VERSION}/${KRN_MGK}_customer_modules_install.${variants_type}
@@ -165,14 +165,14 @@ print_platform()
 {
     echo
     echo "select platform:"
-    echo "   1.  mt6989"
-    echo "   2.  23p"
+    echo "   1.  mt6878"
+    echo "   2.  24m"
     echo
 }
 
 choose_platform()
 {
-    local default_value=mt6989
+    local default_value=mt6878
     local ANSWER
     print_platform
     echo "New Platform need add to here "
@@ -190,13 +190,13 @@ choose_platform()
 
     case $ANSWER in
         1)
-            variants_platform=mt6989
+            variants_platform=mt6878
         ;;
-        mt6989)
-            variants_platform=mt6989
+        mt6878)
+            variants_platform=mt6878
         ;;
        *)
-            variants_platform=mt6989
+            variants_platform=mt6878
         ;;
     esac
     echo "now default auto select platform $variants_platform "

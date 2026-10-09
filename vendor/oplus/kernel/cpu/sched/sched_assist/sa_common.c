@@ -59,7 +59,6 @@
 #include "sa_fair.h"
 #include "sa_priority.h"
 
-
 #ifdef CONFIG_OPLUS_CPU_AUDIO_PERF
 #include "sa_audio.h"
 #endif
@@ -161,6 +160,17 @@ __attribute__((weak)) int schedtune_task_boost(struct task_struct *p)
 {
         return 0;
 }
+
+void (*oplus_lock_boost_android_rvh_schedule_hook)(struct task_struct *prev,
+	struct task_struct *next, struct rq *rq) __read_mostly;
+EXPORT_SYMBOL_GPL(oplus_lock_boost_android_rvh_schedule_hook);
+
+void (*oplus_locking_scheduler_tick_hook)(struct rq *rq) __read_mostly;
+EXPORT_SYMBOL_GPL(oplus_locking_scheduler_tick_hook);
+
+void (*oplus_lazy_check_preempt_wakeup_hook)(struct rq *rq,
+	struct task_struct *p, bool *preempt, bool *nopreempt) __read_mostly;
+EXPORT_SYMBOL_GPL(oplus_lazy_check_preempt_wakeup_hook);
 
 #ifdef CONFIG_OPLUS_FEATURE_INPUT_BOOST
 bool is_webview(struct task_struct *p)
@@ -1443,7 +1453,7 @@ void clear_all_inherit_type(struct task_struct *p)
 int get_max_inherit_gran(struct task_struct *p)
 {
 	if (global_lowend_plat_opt && test_inherit_ux(p, INHERIT_UX_BINDER))
-		return MAX_INHERIT_GRAN * 2;
+		return MAX_INHERIT_GRAN * 6;
 
 	return MAX_INHERIT_GRAN;
 }
@@ -1782,12 +1792,6 @@ void android_rvh_find_lowest_rq_handler(void *unused,
 		*best_cpu = cpumask_first(local_cpu_mask);
 }
 
-/* register vender hook in kernel/sched/core.c */
-void android_rvh_sched_fork_handler(void *unused, struct task_struct *p)
-{
-	init_task_ux_info(p);
-}
-
 void android_rvh_after_enqueue_task_handler(void *unused, struct rq *rq, struct task_struct *p, int flags)
 {
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_CPU_JANKINFO)
@@ -1863,6 +1867,9 @@ void sa_sched_switch_handler(void *unused, bool preempt, struct task_struct *pre
 
 void android_rvh_schedule_handler(void *unused, unsigned int sched_mode, struct task_struct *prev, struct task_struct *next, struct rq *rq)
 {
+	if (oplus_lock_boost_android_rvh_schedule_hook)
+		oplus_lock_boost_android_rvh_schedule_hook(prev, next, rq);
+
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_CPU_JANKINFO)
 	jankinfo_android_rvh_schedule_handler(unused, prev, next, rq);
 #endif
@@ -1894,6 +1901,9 @@ EXPORT_SYMBOL(android_rvh_schedule_handler);
 
 void android_vh_scheduler_tick_handler(void *unused, struct rq *rq)
 {
+	if (oplus_locking_scheduler_tick_hook)
+		oplus_locking_scheduler_tick_hook(rq);
+
 #ifdef CONFIG_OPLUS_FEATURE_SCHED_SPREAD
 	update_rq_nr_imbalance(smp_processor_id());
 #endif /* CONFIG_OPLUS_FEATURE_SCHED_SPREAD */

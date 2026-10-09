@@ -11,10 +11,13 @@ def define_oplus_local_modules():
 		"locking_main.c",
 		"mutex.c",
 		"rwsem.c",
+		"percpu_rwsem.c",
 		"sysfs.c",
 		"kern_lock_stat.c",
 		"rtmutex.c",
 		"*.h",
+		"oplus_lock_boost.c",
+		"shared_mem_channel.c",
         ]),
         conditional_srcs = {
             "CONFIG_LOCKING_PROTECT": {

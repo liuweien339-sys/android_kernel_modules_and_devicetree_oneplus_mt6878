@@ -267,16 +267,25 @@ def define_oplus_chg_v2_module():
         "v2/monitor/oplus_chg_track.c",
         "v2/monitor/oplus_chg_exception.c",
         "v2/plat_ufcs/plat_ufcs_notify.c",
-        "v2/oplus_dischg_boost.c"
+        "v2/oplus_dischg_boost.c",
+        "v2/oplus_gamepad.c"
     ]) + [
         ":oplus_chg_v2_ic_cfg"
     ]
 
     ddk_conditional_srcs = {
+        "CONFIG_OPLUS_TVS_DAMAGE_SUPPORT": {
+            True: [
+                "v2/recovery/oplus_tvs_damage_check.c",
+            ],
+        },
         "CONFIG_OPLUS_CHG_PARALLEL": {
             True: [
                 "v2/oplus_parallel.c",
-                "v2/hal/oplus_virtual_switching.c"
+                "v2/hal/oplus_virtual_switching.c",
+            ],
+            False: [
+                "v2/oplus_batt_parallel.c",
             ],
         },
         "CONFIG_OPLUS_GAUGE_MPC7022": {
@@ -297,6 +306,11 @@ def define_oplus_chg_v2_module():
         "CONFIG_OPLUS_GAUGE_NFG8011B": {
             True: [
                 "v2/gauge_ic/oplus_hal_nfg8011b.c"
+            ],
+        },
+        "CONFIG_OPLUS_GAUGE_CW2217B": {
+            True: [
+                "v2/gauge_ic/oplus_hal_cw2217b.c"
             ],
         },
         "CONFIG_OPLUS_GAUGE_SN28Z729": {

@@ -437,8 +437,108 @@
                 },
                 "overwrite": false
             }
+        },
+        {
+            "lable": "OPLUS_IC_FUNC_GAUGE_GET_C_SOC",
+            "desc": {
+                "zh": "获取电量计c_soc"
+            },
+            "auto_debug_code": true,
+            "parameter_list": ["int *"],
+            "parameter_desc": [
+                {
+                    "range": "0-*",
+                    "type": "out",
+                    "desc": {
+                        "zh": "电量计c_soc"
+                    }
+                }
+            ],
+            "vict": {
+                "read": {
+                    "cmd": "vict -f {id} -G vic-*",
+                    "desc": {
+                        "zh": "N/A"
+                    }
+                },
+                "write": false,
+                "overwrite": {
+                    "cmd": "vict -f {id} -O {val} vic-*",
+                    "desc": {
+                        "zh": "N/A"
+                    }
+                }
+            }
+        },
+        {
+            "lable": "OPLUS_IC_FUNC_GAUGE_SET_HW_SLEEP",
+            "desc": {
+                "en": "Gauge hardware sleep (true) or active (false)",
+                "zh": "设置电量计硬件休眠或唤醒：true进入sleep，false进入active"
+            },
+            "auto_debug_code": true,
+            "parameter_list": ["bool"],
+            "parameter_desc": [
+                {
+                    "range": "0-1",
+                    "type": "in",
+                    "desc": {
+                        "en": "1: hardware sleep, 0: active",
+                        "zh": "1:进入硬件sleep, 0:进入active"
+                    }
+                }
+            ],
+            "vict": {
+                "read": false,
+                "write": {
+                    "cmd": "vict -f {id} -S{val} vic-*",
+                    "desc": {
+                        "zh": "N/A"
+                    }
+                },
+                "overwrite": {
+                    "cmd": "vict -f {id} -O {val} vic-*",
+                    "desc": {
+                        "zh": "N/A"
+                    }
+                }
+            }
+        },
+        {
+            "lable": "OPLUS_IC_FUNC_GAUGE_GET_SUB_BATT_CURR",
+            "desc": {
+                "en": "Read sub-battery gauge current in parallel_total_branch topology (mA)",
+                "zh": "并联 total_branch 拓扑下读取支路分流计电流（CW2217 等），单位 mA"
+            },
+            "auto_debug_code": true,
+            "parameter_list": ["int *"],
+            "parameter_desc": [
+                {
+                    "range": "*",
+                    "type": "out",
+                    "desc": {
+                        "en": "Sub-battery current (mA); positive discharge, negative charge",
+                        "zh": "支路电流，正放电负充电，单位 mA"
+                    }
+                }
+            ],
+            "vict": {
+                "read": {
+                    "cmd": "vict -f {id} -G vic-*",
+                    "desc": {
+                        "zh": "N/A"
+                    }
+                },
+                "write": false,
+                "overwrite": {
+                    "cmd": "vict -f {id} -O {val} vic-*",
+                    "desc": {
+                        "zh": "N/A"
+                    }
+                }
+            }
         }
     ],
 
-    "version": "V6.4:16:a4afdb37e034f45b36dcf72f7793a307fb02305fd37b41550ba17f8c6ff7fda3"
+    "version": "V6.5:19:f5fd23bf9118324a1a8d05853c995c5ce438d46ac015ff1e9eeecbc341488977"
 }

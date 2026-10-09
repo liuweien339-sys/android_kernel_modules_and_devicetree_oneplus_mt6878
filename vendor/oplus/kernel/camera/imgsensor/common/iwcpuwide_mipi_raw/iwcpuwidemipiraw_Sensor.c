@@ -1306,6 +1306,7 @@ void iwcpuwide_write_frame_length(struct subdrv_ctx *ctx, u32 fll)
 	/*	subdrv_i2c_wr_u8_u8(ctx, 0xfd, 0x01);
 		subdrv_i2c_wr_u8_u8(ctx, 0x01, 0x01);	*/
 	}
+	ctx->frame_length_rg = ctx->frame_length;
 
 	DRV_LOG(ctx, "ctx->frame_length(%d), diff_frame_length(%d), vblank(%d)\n",
 		ctx->frame_length, diff_frame_length, vblank);

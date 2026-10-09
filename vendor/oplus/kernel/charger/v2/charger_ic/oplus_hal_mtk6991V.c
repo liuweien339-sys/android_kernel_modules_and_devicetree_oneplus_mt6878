@@ -55,6 +55,7 @@
 #include <mtk_battery.h>
 
 #include <oplus_chg_module.h>
+#include <oplus_chg.h>
 #include <oplus_chg_ic.h>
 #include <oplus_mms.h>
 #include <oplus_mms_wired.h>
@@ -316,6 +317,124 @@ bool oplus_mt_get_vbus_status(void)
 		return false;
 }
 EXPORT_SYMBOL(oplus_mt_get_vbus_status);
+
+#if IS_ENABLED(CONFIG_OPLUS_TVS_DAMAGE_SUPPORT)
+static int oplus_mt6379_tcpc_tvs_set_cc_by_info(struct mtk_charger *info, int pull)
+{
+	int ret;
+
+	if (!info)
+		return -ENODEV;
+
+	if (!info->tcpc)
+		info->tcpc = tcpc_dev_get_by_name("type_c_port0");
+	if (!info->tcpc)
+		return -ENODEV;
+
+	tcpci_lock_typec(info->tcpc);
+	ret = tcpci_set_cc(info->tcpc, pull);
+	tcpci_unlock_typec(info->tcpc);
+
+	return ret;
+}
+
+static int mtk_tvs_cc_inquire_with_retry(struct tcpc_device *tcpc,
+					 u8 *cc1, u8 *cc2)
+{
+	int rc = 0;
+	int retry;
+
+	for (retry = 0; retry < 20; retry++) {
+		rc = tcpm_inquire_remote_cc(tcpc, cc1, cc2, true);
+		if (rc == TCPM_SUCCESS &&
+		    *cc1 != TYPEC_CC_DRP_TOGGLING &&
+		    *cc2 != TYPEC_CC_DRP_TOGGLING)
+			break;
+		usleep_range(10000, 11000);
+	}
+
+	return rc;
+}
+
+static int mtk_tvs_cc_finalize_result(int rc, u8 *cc1, u8 *cc2)
+{
+	if (rc != TCPM_SUCCESS) {
+		chg_err("Tvs_check tcpm_inquire_remote_cc fail, rc=%d\n", rc);
+		*cc1 = TYPEC_CC_VOLT_OPEN;
+		*cc2 = TYPEC_CC_VOLT_OPEN;
+		return rc;
+	}
+	if (*cc1 == TYPEC_CC_DRP_TOGGLING || *cc2 == TYPEC_CC_DRP_TOGGLING) {
+		chg_err("Tvs_check tcpm_inquire_remote_cc timeout, cc1=%u, cc2=%u\n",
+			*cc1, *cc2);
+		*cc1 = TYPEC_CC_VOLT_OPEN;
+		*cc2 = TYPEC_CC_VOLT_OPEN;
+		return rc;
+	}
+	chg_info("Tvs_check cc1 = %u, cc2 = %u\n", *cc1, *cc2);
+
+	return 0;
+}
+
+static int mtk_chg_get_tvs_cc_state(struct oplus_chg_ic_dev *ic_dev, u8 *cc1, u8 *cc2)
+{
+	struct mtk_charger *info;
+	int rc = 0;
+
+	if (!ic_dev || !cc1 || !cc2) {
+		chg_err("cc pointer is null\n");
+		return -EINVAL;
+	}
+
+	info = oplus_chg_ic_get_drvdata(ic_dev);
+	if (!info) {
+		chg_err("pinfo not found\n");
+		return -ENODEV;
+	}
+	if (!info->tcpc)
+		info->tcpc = tcpc_dev_get_by_name("type_c_port0");
+	if (!info->tcpc) {
+		chg_err("get type_c_port0 fail\n");
+		return -ENODEV;
+	}
+
+	*cc1 = TYPEC_CC_VOLT_OPEN;
+	*cc2 = TYPEC_CC_VOLT_OPEN;
+
+	rc = oplus_mt6379_tcpc_tvs_set_cc_by_info(info, TYPEC_CC_OPEN);
+	if (rc < 0) {
+		chg_err("Tvs_check set cc open fail, rc=%d\n", rc);
+		return rc;
+	}
+	usleep_range(10000, 11000);
+	rc = oplus_mt6379_tcpc_tvs_set_cc_by_info(info, TYPEC_CC_DRP);
+	if (rc < 0) {
+		chg_err("Tvs_check set cc drp fail, rc=%d\n", rc);
+		oplus_mt6379_tcpc_tvs_set_cc_by_info(info, TYPEC_CC_OPEN);
+		return rc;
+	}
+
+	rc = mtk_tvs_cc_inquire_with_retry(info->tcpc, cc1, cc2);
+	oplus_mt6379_tcpc_tvs_set_cc_by_info(info, TYPEC_CC_OPEN);
+	return mtk_tvs_cc_finalize_result(rc, cc1, cc2);
+}
+
+static int mtk_chg_set_tvs_cc_open(struct oplus_chg_ic_dev *ic_dev)
+{
+	struct mtk_charger *info;
+
+	if (!ic_dev)
+		return -EINVAL;
+
+	info = oplus_chg_ic_get_drvdata(ic_dev);
+	if (!info) {
+		chg_err("pinfo not found\n");
+		return -ENODEV;
+	}
+
+	return oplus_mt6379_tcpc_tvs_set_cc_by_info(info, TYPEC_CC_OPEN);
+}
+#endif /* CONFIG_OPLUS_TVS_DAMAGE_SUPPORT */
 
 int oplus_chg_get_notify_flag(void)
 {
@@ -1048,6 +1167,31 @@ int mtk_charger_notifier(struct mtk_charger *info, int event)
 	return srcu_notifier_call_chain(&info->evt_nh, event, NULL);
 }
 
+static void oplus_parse_aicl_thr_table(struct mtk_charger *info, struct device_node *node)
+{
+	int rc = 0;
+
+	info->aicl_thr_table_init = false;
+	rc = of_property_count_elems_of_size(node, "oplus,aicl_thr_table", sizeof(u32));
+	if (rc >= 0) {
+		int length = rc;
+
+		if (length == AICL_POINT_INDEX_MAX * 3) {
+			rc = of_property_read_u32_array(node, "oplus,aicl_thr_table",
+				(u32 *)info->aicl_thr_table, length);
+			if (rc < 0) {
+				chg_err("read %s failed, rc=%d\n", "oplus,aicl_thr_table", rc);
+			} else {
+				info->aicl_thr_table_init = true;
+				chg_err("aicl_thr_table loaded from DT\n");
+			}
+		} else {
+			chg_err("Count %s invalid, rc=%d (expect %d)\n",
+				"oplus,aicl_thr_table", rc, AICL_POINT_INDEX_MAX * 3);
+		}
+	}
+}
+
 static void mtk_charger_parse_dt(struct mtk_charger *info,
 				struct device *dev)
 {
@@ -1436,6 +1580,7 @@ static void mtk_charger_parse_dt(struct mtk_charger *info,
 	} else {
 		info->low_batt_otg_boost_curr_ua = 0;
 	}
+	oplus_parse_aicl_thr_table(info, np);
 
 	chr_debug("%s:usbtemp dischg (configurable, reg, mask, enable, disable):(%d, %d, %d, %d, %d)\n",
 	          __func__, info->usbtemp_dischg_reg_configurable, info->usbtemp_dischg_reg_addr,
@@ -4061,6 +4206,8 @@ int psy_charger_set_property(struct power_supply *psy,
 			val->intval;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+		if (oplus_chg_get_fcs_support_flags() && !oplus_comm_get_boot_completed())
+			break;
 		if (oplus_chg_get_common_charge_icl_support_flags()) {
 			if (val->intval > 0) {
 				cancel_delayed_work_sync(&info->charger_suspend_recovery_work);
@@ -4381,6 +4528,68 @@ static int oplus_discover_svid(struct tcpc_device *tcpc_dev)
 	return ret;
 }
 
+static void oplus_store_vdm_info(struct mtk_charger *info, struct tcp_dpm_custom_vdm_data *vdm_data)
+{
+	if (!info || !vdm_data) {
+		chg_err("info or vdm_data is NULL");
+		return;
+	}
+
+	chg_info("store vdm_info: cnt=%d\n", vdm_data->cnt);
+	mutex_lock(&info->vdm_info_lock);
+	info->vdm_info_cnt = vdm_data->cnt;
+	memmove(info->vdm_info_data, vdm_data->data,
+		sizeof(u32) * min(vdm_data->cnt, ARRAY_SIZE(info->vdm_info_data)));
+	mutex_unlock(&info->vdm_info_lock);
+}
+
+static void oplus_clear_vdm_info(struct mtk_charger *info)
+{
+	if (!info) {
+		chg_err("info is NULL");
+		return;
+	}
+
+	chg_info("clear vdm_info\n");
+	mutex_lock(&info->vdm_info_lock);
+	info->vdm_info_cnt = 0;
+	memset(info->vdm_info_data, 0, sizeof(info->vdm_info_data));
+	mutex_unlock(&info->vdm_info_lock);
+}
+
+static void oplus_send_vdm_for_joystick(struct tcpc_device *tcpc_dev)
+{
+	int ret, i;
+	struct tcp_dpm_custom_vdm_data vdm_data = { 0 };
+
+	if (tcpc_dev == NULL)
+		return;
+
+	vdm_data.cnt = 1;
+	vdm_data.wait_resp = true;
+	vdm_data.data[0] = 0xFF005518;
+
+	ret = tcpm_dpm_send_custom_vdm(tcpc_dev, &vdm_data, NULL);
+	if (ret != TCPM_SUCCESS) {
+		chg_err("oplus_send_vdm_for_joystick fail, ret = %d\n", ret);
+		oplus_clear_vdm_info(pinfo);
+		return;
+	}
+
+	for (i = 0; i < vdm_data.cnt; i++)
+		chg_info("recv vdm_data[%d] = 0x%08x\n", i, vdm_data.data[i]);
+
+	oplus_store_vdm_info(pinfo, &vdm_data);
+}
+
+static void oplus_joystick_vdm_work(struct work_struct *work)
+{
+	struct mtk_charger *chip = container_of(work,
+		struct mtk_charger, joystick_vdm_work);
+
+	oplus_send_vdm_for_joystick(chip->tcpc);
+}
+
 static int oplus_get_adapter_svid(void)
 {
 	int ret = 0;
@@ -4622,6 +4831,8 @@ static int pd_tcp_notifier_call(struct notifier_block *pnb,
 	case TCP_NOTIFY_SINK_VBUS:
 		chg_info("pd type:%d. sink vbus %dmV %dmA type(0x%02X)\n",
 		         pinfo->pd_type, noti->vbus_state.mv, noti->vbus_state.ma, noti->vbus_state.type);
+		if (oplus_chg_get_fcs_support_flags() && !oplus_comm_get_boot_completed())
+			break;
 		if (oplus_chg_get_common_charge_icl_support_flags() &&
 		    pinfo->pd_type != MTK_PD_CONNECT_NONE &&
 		    noti->vbus_state.ma <= SINK_SUSPEND_CURRENT) {
@@ -4697,17 +4908,21 @@ static int pd_tcp_notifier_call(struct notifier_block *pnb,
 		if (noti->typec_state.old_state == TYPEC_UNATTACHED &&
 			noti->typec_state.new_state == TYPEC_ATTACHED_SRC) {
 			power_supply_changed(pinfo->psy1);
-			chr_err("adb she-C SRC plug in\n");
+			schedule_work(&pinfo->joystick_vdm_work);
+			chr_err("Type-C SRC plug in\n");
 		} else if (noti->typec_state.old_state == TYPEC_UNATTACHED &&
 			noti->typec_state.new_state == TYPEC_ATTACHED_SNK) {
 			chr_err("Type-C SINK plug in\n");
+			schedule_work(&pinfo->joystick_vdm_work);
 		} else if ((noti->typec_state.old_state == TYPEC_ATTACHED_SRC) &&
 			noti->typec_state.new_state == TYPEC_UNATTACHED) {
 			pinfo->source_plug_out = true;
+			oplus_clear_vdm_info(pinfo);
 			chr_err("Type-C SRC plug out\n");
 		} else if ((noti->typec_state.old_state == TYPEC_ATTACHED_SNK) &&
 			noti->typec_state.new_state == TYPEC_UNATTACHED) {
 			chr_err("Type-C SNK plug out\n");
+			oplus_clear_vdm_info(pinfo);
 			schedule_delayed_work(&pinfo->publish_close_cp_item_work, 0);
 		}
 		pinfo->typec_state = noti->typec_state.new_state;
@@ -4733,10 +4948,12 @@ static int pd_tcp_notifier_call(struct notifier_block *pnb,
 
 		cancel_delayed_work_sync(&pinfo->detach_clean_work);
 		if (noti->chrdet_state.chrdet == 0) {
+			cancel_work_sync(&pinfo->joystick_vdm_work);
 			oplus_chg_ic_virq_trigger(pinfo->ic_dev, OPLUS_IC_VIRQ_SVID);
 
 			for (i = 0; i < pinfo->cap_nr; i++)
 				pinfo->pdo[i].pdo_data = 0;
+			oplus_clear_vdm_info(pinfo);
 			oplus_chg_suspend_charger(false, PD_PDO_ICL_VOTER);
 			/*fix the one plus charger break bug: delay to set the pd_svooc state*/
 			schedule_delayed_work(&pinfo->detach_clean_work, msecs_to_jiffies(500));
@@ -4977,6 +5194,18 @@ static int oplus_mt6379_check_charging_enable(struct mtk_charger *info)
 	return (power_path_en && enable);
 }
 
+static int oplus_chg_get_aicl_thr_index(struct mtk_charger *info, int vbatt)
+{
+	int index = 0;
+	for (index = 0; index < AICL_POINT_INDEX_MAX; index++) {
+		if (vbatt <= info->aicl_thr_table[index].vbat_thr)
+			break;
+	}
+	if (index >= AICL_POINT_INDEX_MAX - 1)
+		index = AICL_POINT_INDEX_MAX - 1;
+	return index;
+}
+
 static int oplus_mt6379_set_aicl_point(struct oplus_chg_ic_dev *ic_dev, int vbatt)
 {
 	int rc = 0;
@@ -4988,6 +5217,7 @@ static int oplus_mt6379_set_aicl_point(struct oplus_chg_ic_dev *ic_dev, int vbat
 	int aicl_point = AICL_POINT_VOL_9V;
 	int charger_type;
 	bool present = false;
+	int aicl_thr_index = 0;
 
 	if (!ic_dev) {
 		chg_err("set aicl_point fail, ic_dev is null\n");
@@ -5019,13 +5249,18 @@ static int oplus_mt6379_set_aicl_point(struct oplus_chg_ic_dev *ic_dev, int vbat
 			&& info->oplus_pd_sdp_svid)
 			hw_aicl_point = HW_AICL_POINT_VOL_6V_PHASE1;
 	} else {
-		if (hw_aicl_point == AICL_POINT_VOL_9V || hw_aicl_point == DUAL_BAT_AICL_POINT_VOL_9V ||
-		    hw_aicl_point == USB_HW_AICL_POINT)
-			hw_aicl_point = HW_AICL_POINT_VOL_5V_PHASE1;
-		if (hw_aicl_point == HW_AICL_POINT_VOL_5V_PHASE1 && vbatt > AICL_POINT_VOL_5V)
-			hw_aicl_point = HW_AICL_POINT_VOL_5V_PHASE2;
-		else if (hw_aicl_point == HW_AICL_POINT_VOL_5V_PHASE2 && vbatt <= AICL_POINT_VOL_5V)
-			hw_aicl_point = HW_AICL_POINT_VOL_5V_PHASE1;
+		if (info->aicl_thr_table_init) {
+			aicl_thr_index = oplus_chg_get_aicl_thr_index(info, vbatt);
+			hw_aicl_point = info->aicl_thr_table[aicl_thr_index].hw_aicl;
+		} else {
+			if (hw_aicl_point == AICL_POINT_VOL_9V || hw_aicl_point == DUAL_BAT_AICL_POINT_VOL_9V ||
+				hw_aicl_point == USB_HW_AICL_POINT)
+				hw_aicl_point = HW_AICL_POINT_VOL_5V_PHASE1;
+			if (hw_aicl_point == HW_AICL_POINT_VOL_5V_PHASE1 && vbatt > AICL_POINT_VOL_5V)
+				hw_aicl_point = HW_AICL_POINT_VOL_5V_PHASE2;
+			else if (hw_aicl_point == HW_AICL_POINT_VOL_5V_PHASE2 && vbatt <= AICL_POINT_VOL_5V)
+				hw_aicl_point = HW_AICL_POINT_VOL_5V_PHASE1;
+		}
 
 		mtk_chg_input_present(info->ic_dev, &present);
 		if (type_rc >= 0 && info->usb_aicl_enhance &&
@@ -5152,6 +5387,7 @@ static int oplus_mt6379_input_current_limit_write(struct mtk_charger *info, int 
 	int charger_type;
 	bool present = false;
 	int max_pdo_current;
+	int aicl_thr_index = 0;
 
 	for (i = ARRAY_SIZE(usb_icl) - 1; i >= 0; i--) {
 		if (usb_icl[i] <= value)
@@ -5176,10 +5412,15 @@ static int oplus_mt6379_input_current_limit_write(struct mtk_charger *info, int 
 		    (chg_type == OPLUS_CHG_USB_TYPE_PD || chg_type == OPLUS_CHG_USB_TYPE_QC2)) {
 			aicl_point = aicl_point_temp;
 		} else {
-			if (batt_volt > AICL_POINT_VOL_5V)
-				aicl_point = SW_AICL_POINT_VOL_5V_PHASE2;
-			else
-				aicl_point = SW_AICL_POINT_VOL_5V_PHASE1;
+			if (info->aicl_thr_table_init) {
+				aicl_thr_index = oplus_chg_get_aicl_thr_index(info, batt_volt);
+				aicl_point = info->aicl_thr_table[aicl_thr_index].sw_aicl;
+			} else {
+				if (batt_volt > AICL_POINT_VOL_5V)
+					aicl_point = SW_AICL_POINT_VOL_5V_PHASE2;
+				else
+					aicl_point = SW_AICL_POINT_VOL_5V_PHASE1;
+			}
 		}
 	} else {
 		chg_info("gauge_topic is null, use default aicl_point 4500\n");
@@ -6730,6 +6971,33 @@ static int mtk_chg_is_oplus_svid(struct oplus_chg_ic_dev *ic_dev, bool *oplus_sv
 	return 0;
 }
 
+static int mtk_chg_get_vdm_info(struct oplus_chg_ic_dev *ic_dev, u32 *data, int *cnt)
+{
+	struct mtk_charger *chip;
+	int copy_cnt;
+
+	if (ic_dev == NULL) {
+		chg_err("oplus_chg_ic_dev is NULL");
+		return -ENODEV;
+	}
+	if (data == NULL || cnt == NULL) {
+		chg_err("data or cnt is NULL");
+		return -EINVAL;
+	}
+	if (*cnt < 0) {
+		chg_err("cnt is invalid");
+		return -EINVAL;
+	}
+
+	chip = oplus_chg_ic_get_drvdata(ic_dev);
+	mutex_lock(&chip->vdm_info_lock);
+	copy_cnt = min(*cnt, chip->vdm_info_cnt);
+	memmove(data, chip->vdm_info_data, sizeof(u32) * copy_cnt);
+	*cnt = copy_cnt;
+	mutex_unlock(&chip->vdm_info_lock);
+	return 0;
+}
+
 static int oplus_chg_get_rvs_chg_msg_type(struct oplus_chg_ic_dev *ic_dev, int *msg_type)
 {
 	struct mtk_charger *chip;
@@ -7334,6 +7602,16 @@ static void *oplus_chg_get_func(struct oplus_chg_ic_dev *ic_dev,
 		func = OPLUS_CHG_IC_FUNC_CHECK(OPLUS_IC_FUNC_BUCK_GET_TYPEC_STATE,
 					       mtk_chg_get_typec_state);
 		break;
+#if IS_ENABLED(CONFIG_OPLUS_TVS_DAMAGE_SUPPORT)
+	case OPLUS_IC_FUNC_BUCK_GET_TVS_CC_STATE:
+		func = OPLUS_CHG_IC_FUNC_CHECK(OPLUS_IC_FUNC_BUCK_GET_TVS_CC_STATE,
+					       mtk_chg_get_tvs_cc_state);
+		break;
+	case OPLUS_IC_FUNC_BUCK_SET_TVS_CC_OPEN:
+		func = OPLUS_CHG_IC_FUNC_CHECK(OPLUS_IC_FUNC_BUCK_SET_TVS_CC_OPEN,
+					       mtk_chg_set_tvs_cc_open);
+		break;
+#endif
 	case OPLUS_IC_FUNC_BUCK_GET_CHARGER_TYPE:
 		func = OPLUS_CHG_IC_FUNC_CHECK(OPLUS_IC_FUNC_BUCK_GET_CHARGER_TYPE,
 							mtk_chg_get_charger_type);
@@ -7470,6 +7748,10 @@ static void *oplus_chg_get_func(struct oplus_chg_ic_dev *ic_dev,
 		break;
 	case OPLUS_IC_FUNC_BUCK_GET_LPD_INFO:
 		func = OPLUS_CHG_IC_FUNC_CHECK(OPLUS_IC_FUNC_BUCK_GET_LPD_INFO, mtk_chg_get_lpd_info);
+		break;
+	case OPLUS_IC_FUNC_BUCK_GET_VDM_INFO:
+		func = OPLUS_CHG_IC_FUNC_CHECK(OPLUS_IC_FUNC_BUCK_GET_VDM_INFO,
+					       mtk_chg_get_vdm_info);
 		break;
 	default:
 		chg_err("this func(=%d) is not supported\n", func_id);
@@ -9066,6 +9348,7 @@ static int mtk_charger_probe(struct platform_device *pdev)
 	mutex_init(&info->cable_out_lock);
 	mutex_init(&info->charger_lock);
 	mutex_init(&info->pd_lock);
+	mutex_init(&info->vdm_info_lock);
 
 	name = devm_kasprintf(&pdev->dev, GFP_KERNEL, "%s",
 		"charger suspend wakelock");
@@ -9272,6 +9555,7 @@ static int mtk_charger_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&pinfo->sourcecap_done_work, oplus_sourcecap_done_work);
 	INIT_DELAYED_WORK(&pinfo->charger_suspend_recovery_work, oplus_charger_suspend_recovery_work);
 	INIT_DELAYED_WORK(&pinfo->publish_close_cp_item_work, oplus_publish_close_cp_item_work);
+	INIT_WORK(&pinfo->joystick_vdm_work, oplus_joystick_vdm_work);
 	INIT_DELAYED_WORK(&pinfo->svid_check_work, oplus_svid_check_work);
 	INIT_DELAYED_WORK(&pinfo->reverse_chg_svid_check_work, oplus_reverse_chg_svid_check_work);
 	INIT_DELAYED_WORK(&pinfo->sink_request_check_work, oplus_sink_request_check_work);
@@ -9302,6 +9586,25 @@ static void mtk_charger_remove(struct platform_device *dev)
 static int mtk_charger_remove(struct platform_device *dev)
 #endif
 {
+	struct mtk_charger *info = platform_get_drvdata(dev);
+
+	if (!info) {
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0))
+		return -EINVAL;
+#else
+		return;
+#endif
+	}
+	if (!IS_ERR_OR_NULL(info->wls_subs))
+		oplus_mms_unsubscribe(info->wls_subs);
+	if (!IS_ERR_OR_NULL(info->wired_subs))
+		oplus_mms_unsubscribe(info->wired_subs);
+
+	mutex_destroy(&info->vdm_info_lock);
+	mutex_destroy(&info->pd_lock);
+	mutex_destroy(&info->charger_lock);
+	mutex_destroy(&info->cable_out_lock);
+
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0))
 	return 0;
 #endif

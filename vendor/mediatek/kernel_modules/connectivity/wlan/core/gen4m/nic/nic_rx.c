@@ -39,6 +39,11 @@
 #include "gl_csi.h"
 #endif
 
+#ifdef OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT
+#include "oplus_wifi_rx_return_task.h"
+#endif /* OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT */
+
+
 /*******************************************************************************
  *                              C O N S T A N T S
  *******************************************************************************
@@ -1312,7 +1317,7 @@ void nicRxProcessPktWithoutReorder(struct ADAPTER
 	/* Move SKB allocation to another context to reduce RX latency,
 	 * only if SKB is NULL.
 	 */
-	if (!prSwRfb->pvPacket) {
+	if (IS_RX_RFB_RETURN_TASK_ENABLED(prAdapter) && !prSwRfb->pvPacket) {
 		nicRxReturnRFB(prAdapter, prSwRfb);
 		kal_tasklet_hi_schedule(&prAdapter->prGlueInfo->rRxRfbRetTask);
 		return;

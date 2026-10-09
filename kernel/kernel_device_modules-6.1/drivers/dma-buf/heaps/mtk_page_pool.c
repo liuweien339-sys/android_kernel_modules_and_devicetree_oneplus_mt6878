@@ -86,9 +86,13 @@ struct page *mtk_dmabuf_page_pool_fetch(struct mtk_dmabuf_page_pool *pool)
 {
 	struct page *page = NULL;
 
+#ifdef CONFIG_HIGHMEM
 	page = mtk_dmabuf_page_pool_remove(pool, POOL_HIGHPAGE);
 	if (!page)
 		page = mtk_dmabuf_page_pool_remove(pool, POOL_LOWPAGE);
+#else
+	page = mtk_dmabuf_page_pool_remove(pool, POOL_LOWPAGE);
+#endif
 
 	return page;
 }
@@ -216,9 +220,13 @@ int mtk_dmabuf_page_pool_do_shrink(struct mtk_dmabuf_page_pool *pool, gfp_t gfp_
 		struct page *page;
 
 		/* Try to free low pages first */
+#ifdef CONFIG_HIGHMEM
 		page = mtk_dmabuf_page_pool_remove(pool, POOL_LOWPAGE);
 		if (!page)
 			page = mtk_dmabuf_page_pool_remove(pool, POOL_HIGHPAGE);
+#else
+		page = mtk_dmabuf_page_pool_remove(pool, POOL_LOWPAGE);
+#endif
 
 		if (!page)
 			break;

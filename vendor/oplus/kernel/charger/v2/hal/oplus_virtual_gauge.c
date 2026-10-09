@@ -721,12 +721,28 @@ static int oplus_chg_vg_get_real_time_curr(struct oplus_chg_ic_dev *ic_dev,
 	return rc;
 }
 
+static int oplus_chg_vg_get_batt_curr_from_child(struct oplus_virtual_gauge_ic *chip,
+						 int index, int *curr_ma)
+{
+	int rc;
+
+	if (!func_is_support(&chip->child_list[index],
+			     OPLUS_IC_FUNC_GAUGE_GET_BATT_CURR))
+		return -ENOTSUPP;
+
+	rc = oplus_chg_ic_func(chip->child_list[index].ic_dev,
+			       OPLUS_IC_FUNC_GAUGE_GET_BATT_CURR, curr_ma);
+	if (rc < 0 && rc != -ENOTSUPP)
+		chg_err("child ic[%d] get battery current error, rc=%d\n", index, rc);
+	return rc;
+}
+
 static int oplus_chg_vg_get_batt_curr(struct oplus_chg_ic_dev *ic_dev,
 				      int *curr_ma)
 {
 	struct oplus_virtual_gauge_ic *chip;
 	int i;
-	int rc = 0;
+	int rc = -ENOTSUPP;
 
 	if (ic_dev == NULL) {
 		chg_err("oplus_chg_ic_dev is NULL");
@@ -734,21 +750,99 @@ static int oplus_chg_vg_get_batt_curr(struct oplus_chg_ic_dev *ic_dev,
 	}
 
 	chip = oplus_chg_ic_get_drvdata(ic_dev);
+	/*
+	 * parallel_total_branch: I_total must come from the pack gauge (e.g.
+	 * bq27541). Skip branch gauges (e.g. cw2217) that also expose
+	 * GET_SUB_BATT_CURR, otherwise i_total ~= i_branch and main stays 0.
+	 */
+	for (i = 0; i < chip->child_num; i++) {
+		if (func_is_support(&chip->child_list[i],
+				    OPLUS_IC_FUNC_GAUGE_GET_SUB_BATT_CURR))
+			continue;
+		rc = oplus_chg_vg_get_batt_curr_from_child(chip, i, curr_ma);
+		if (rc == -ENOTSUPP)
+			continue;
+		return rc;
+	}
+	for (i = 0; i < chip->child_num; i++) {
+		rc = oplus_chg_vg_get_batt_curr_from_child(chip, i, curr_ma);
+		if (rc == -ENOTSUPP)
+			continue;
+		return rc;
+	}
+
+	return rc;
+}
+
+
+static int oplus_chg_vg_get_sub_batt_curr(struct oplus_chg_ic_dev *ic_dev,
+						   int *curr_ma)
+{
+	struct oplus_virtual_gauge_ic *chip;
+	int i;
+	int rc = -ENOTSUPP;
+
+	if (ic_dev == NULL) {
+		chg_err("oplus_chg_ic_dev is NULL");
+		return -ENODEV;
+	}
+
+	chip = oplus_chg_ic_get_drvdata(ic_dev);
+	if (chip == NULL) {
+		chg_err("chip is NULL");
+		return -ENODEV;
+	}
+
 	for (i = 0; i < chip->child_num; i++) {
 		if (!func_is_support(&chip->child_list[i],
-				     OPLUS_IC_FUNC_GAUGE_GET_BATT_CURR)) {
-			rc = (rc == 0) ? -ENOTSUPP : rc;
+				     OPLUS_IC_FUNC_GAUGE_GET_SUB_BATT_CURR))
 			continue;
-		}
 		rc = oplus_chg_ic_func(chip->child_list[i].ic_dev,
-				       OPLUS_IC_FUNC_GAUGE_GET_BATT_CURR,
+				       OPLUS_IC_FUNC_GAUGE_GET_SUB_BATT_CURR,
 				       curr_ma);
 		if (rc == -ENOTSUPP)
 			continue;
 		if (rc < 0)
-			chg_err("child ic[%d] get battery current error, rc=%d\n",
+			chg_err("child ic[%d] get sub batt curr error, rc=%d\n",
 				i, rc);
 		break;
+	}
+
+	return rc;
+}
+
+static int oplus_chg_vg_set_hw_sleep(struct oplus_chg_ic_dev *ic_dev, bool sleep)
+{
+	struct oplus_virtual_gauge_ic *chip;
+	int i;
+	int rc = -ENOTSUPP;
+	int child_rc;
+
+	if (ic_dev == NULL) {
+		chg_err("oplus_chg_ic_dev is NULL");
+		return -ENODEV;
+	}
+
+	chip = oplus_chg_ic_get_drvdata(ic_dev);
+	if (chip == NULL) {
+		chg_err("chip is NULL");
+		return -ENODEV;
+	}
+
+	for (i = 0; i < chip->child_num; i++) {
+		if (!func_is_support(&chip->child_list[i],
+				     OPLUS_IC_FUNC_GAUGE_SET_HW_SLEEP))
+			continue;
+		child_rc = oplus_chg_ic_func(chip->child_list[i].ic_dev,
+					     OPLUS_IC_FUNC_GAUGE_SET_HW_SLEEP,
+					     sleep);
+		if (child_rc < 0) {
+			chg_err("child ic[%d] hw sleep=%d error, rc=%d\n", i, sleep,
+				child_rc);
+			rc = child_rc;
+		} else {
+			rc = 0;
+		}
 	}
 
 	return rc;
@@ -4889,6 +4983,15 @@ static void *oplus_chg_vg_get_func(struct oplus_chg_ic_dev *ic_dev,
 	case OPLUS_IC_FUNC_GAUGE_SET_FAST_SAMPLING:
 		func = OPLUS_CHG_IC_FUNC_CHECK(OPLUS_IC_FUNC_GAUGE_SET_FAST_SAMPLING,
 			oplus_chg_vg_set_fast_sampling);
+		break;
+	case OPLUS_IC_FUNC_GAUGE_SET_HW_SLEEP:
+		func = OPLUS_CHG_IC_FUNC_CHECK(OPLUS_IC_FUNC_GAUGE_SET_HW_SLEEP,
+					       oplus_chg_vg_set_hw_sleep);
+		break;
+	case OPLUS_IC_FUNC_GAUGE_GET_SUB_BATT_CURR:
+		func = OPLUS_CHG_IC_FUNC_CHECK(
+			OPLUS_IC_FUNC_GAUGE_GET_SUB_BATT_CURR,
+			oplus_chg_vg_get_sub_batt_curr);
 		break;
 	case OPLUS_IC_FUNC_GAUGE_CHECK_IMP_MODEL:
 		func = OPLUS_CHG_IC_FUNC_CHECK(OPLUS_IC_FUNC_GAUGE_CHECK_IMP_MODEL,

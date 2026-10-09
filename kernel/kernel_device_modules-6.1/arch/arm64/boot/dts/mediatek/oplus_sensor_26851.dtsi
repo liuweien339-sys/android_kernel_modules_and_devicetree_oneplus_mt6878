@@ -317,6 +317,10 @@
 			chop_timeout_ms = <700>;
 			chop_buffer_size = <10>;
 		};
+		oplus_car_motion: oplus_car_motion {
+			status = "okay";
+			support_car_motion = <1>;
+		};
 	};
 /* sensor end */
 };

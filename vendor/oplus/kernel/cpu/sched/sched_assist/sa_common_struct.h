@@ -33,6 +33,13 @@ struct  amu_uid_entry {
 /*#endif*/
 
 /*#if IS_ENABLED(CONFIG_OPLUS_LOCKING_STRATEGY)*/
+enum locking_info_state {
+	UX_CONTRIB_BIT,
+	NEED_RESCHED_LAZY_BIT,
+	LOCK_BOOST_TICKOUT_BIT,
+	LOCK_BOOST_COUNT_BIT,
+};
+
 struct locking_info {
 	u64 waittime_stamp;
 	u64 holdtime_stamp;
@@ -61,7 +68,9 @@ struct locking_info {
 	struct task_struct *owner;
 	struct list_head lock_head;
 	u64 clear_seq;
+	unsigned long state_flags;
 	atomic_t lock_depth;
+	atomic_t lazy_resched_tick_count;
 };
 /*#endif*/
 
@@ -136,6 +145,7 @@ struct oplus_task_struct {
 	struct list_head locking_entry;
 	int locking_depth;
 	int lk_tick_hit;
+	u64 pcp_timeout_jiffies;
 /*#endif*/
 
 /*#if IS_ENABLED(CONFIG_OPLUS_LOCKING_STRATEGY)*/

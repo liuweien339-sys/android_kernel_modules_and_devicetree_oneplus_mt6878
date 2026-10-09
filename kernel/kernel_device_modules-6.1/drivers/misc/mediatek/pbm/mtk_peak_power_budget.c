@@ -293,7 +293,10 @@ void kicker_ppb_request_power(enum ppb_kicker kicker, unsigned int power)
 		break;
 	}
 
-	mtk_power_budget_manager(kicker, &ppb);
+	if (ppb.vsys_budget)
+		mtk_power_budget_manager(kicker, &ppb);
+	else
+		pr_info("[%s] not update to EB because vsys_budget = 0\n", __func__);
 }
 EXPORT_SYMBOL(kicker_ppb_request_power);
 
@@ -1504,6 +1507,9 @@ static int peak_power_budget_probe(struct platform_device *pdev)
 	}
 	get_md_dbm_info();
 	ppb_set_wifi_pwr_addr_by_dts();
+
+	ppb_write_sram(100000, PPB_VSYS_PWR);
+	ppb_write_sram(-1, PPB_APU_PWR);
 
 	ppb_ctrl.ppb_drv_done = 1;
 

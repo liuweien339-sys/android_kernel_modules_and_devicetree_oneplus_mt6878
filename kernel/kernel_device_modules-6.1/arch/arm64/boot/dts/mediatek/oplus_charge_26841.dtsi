@@ -987,6 +987,7 @@
 		ovp_reg = <0x36>;/* vbat ovp 4.85v */
 		vbus_ovp_reg = /bits/ 8 <0x5A>;/* vbus ovp 10.5v */
 		oplus_spec,voocphy_current_default = <41>;
+		oplus_spec,ap_control_allow;
 
 		oplus_spec,svooc_cool_down_current_limit = <82 20 20 24 30 34 40 44 50 54 60 64 70 74>;
 		oplus_spec,vooc_cool_down_current_limit = <30 20 20 24 30 34 40 44 50 54 60 64 70 74>;

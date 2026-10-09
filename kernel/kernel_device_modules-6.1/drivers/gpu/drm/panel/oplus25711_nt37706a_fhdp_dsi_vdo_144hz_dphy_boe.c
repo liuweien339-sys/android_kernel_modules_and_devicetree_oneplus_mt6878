@@ -1426,7 +1426,7 @@ static int oplus_ofp_set_lhbm_pressed_icon_single(struct drm_panel *panel, void 
 		}
 	}
 #if defined(CONFIG_PXLW_IRIS)
-	if (iris_is_chip_supported() && (1 == en))
+	if (iris_is_chip_supported())
 		iris_pack_panel_cmd_pt(NULL, 0, true);
 #endif
 	ctx->hbm_en = en;

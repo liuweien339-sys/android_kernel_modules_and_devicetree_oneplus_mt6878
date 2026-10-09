@@ -6,6 +6,8 @@
 #ifndef __OPLUS_CW2217B_H__
 #define __OPLUS_CW2217B_H__
 
+#include <linux/atomic.h>
+#include <linux/mutex.h>
 #include <linux/regmap.h>
 #include <oplus_chg_ic.h>
 #include <oplus_mms_gauge.h>
@@ -65,6 +67,8 @@
 
 #define QUEUE_DELAYED_WORK_TIME  5000
 #define QUEUE_START_WORK_TIME    50
+#define CW2217_SUB_CURR_HIST_LEN 3
+#define CW2217_SUB_CURR_FILTER_INTERVAL_MS 300
 
 #define CW_REG_WORD             2
 #define CW_REG_BYTE             1
@@ -173,6 +177,17 @@ struct cw_battery {
 	int cw_ui_full;
 	bool cw_switch_config_profile;
 	bool ignore_battery_authenticate;
+	/* DT: oplus,use_as_branch_curr_gauge — branch shunt curr, not main pack FG */
+	bool use_as_branch_curr_gauge;
+	/* GET_SUB_BATT_CURR sliding-window average (last CW2217_SUB_CURR_HIST_LEN samples) */
+	int sub_curr_hist[CW2217_SUB_CURR_HIST_LEN];
+	int sub_curr_hist_idx;
+	int sub_curr_hist_cnt;
+	/* Also serializes filter wq create/mod vs destroy; not held across cancel_sync. */
+	struct mutex sub_curr_hist_lock;
+	struct workqueue_struct *sub_curr_filter_wq;
+	struct delayed_work sub_curr_filter_work;
+	atomic_t sub_curr_filter_running;
 	int cw_user_rsense;
 	unsigned char cw_config_profile[SIZE_OF_PROFILE];
 	u32 batid_voltage_range[BATTID_ARR_LEN][BATTID_ARR_WIDTH];
@@ -182,6 +197,16 @@ struct cw_battery {
 	u32 debug_force_cw_err;
 	bool cw_err_uploading;
 	struct delayed_work cw_track_update_work;
+	/* Branch gauge deferred HW init: max CW2217_HW_BRINGUP_RETRY_MAX, 5s apart */
+	struct delayed_work hw_bringup_retry_work;
+	unsigned int hw_bringup_retry_cnt;
+	bool sw_init_done;
+	bool sysfs_group_created;
+	bool probe_sw_done;
+	atomic_t hw_started;
+	bool hw_bringup_in_progress;
+	unsigned int branch_i2c_fail_streak;
+	atomic_t suspended;
 	char track_info[CW_INFO_LEN];
 	u8 device_name[CW_NAME_LEN];
 	int device_type;

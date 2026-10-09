@@ -35,6 +35,7 @@
 #include <oplus_mms_gauge.h>
 #include <oplus_chg_comm.h>
 #include <oplus_batt_bal.h>
+#include <oplus_parallel.h>
 #include <oplus_chg_wired.h>
 #include <oplus_chg_wls.h>
 #include <oplus_hal_wls.h>
@@ -658,11 +659,14 @@ struct oplus_chg_wls {
 	struct oplus_mms *comm_topic;
 	struct oplus_mms *err_topic;
 	struct oplus_mms *batt_bal_topic;
+	struct oplus_mms *parallel_topic;
 	struct mms_subscribe *wls_subs;
 	struct mms_subscribe *gauge_subs;
 	struct mms_subscribe *wired_subs;
 	struct mms_subscribe *comm_subs;
 	struct mms_subscribe *batt_bal_subs;
+	struct mms_subscribe *parallel_subs;
+	int parallel_curr_limit_ibat;
 	struct battery_info batt_info;
 	struct wls_mms_info mms_info;
 
@@ -721,6 +725,7 @@ struct oplus_chg_wls {
 	struct work_struct fcc_gear_update_work;
 	struct work_struct cool_down_update_work;
 	struct work_struct batt_bal_curr_limit_work;
+	struct work_struct parallel_curr_limit_work;
 	struct work_struct adapter_curve_vote_work;
 	struct wakeup_source *rx_wake_lock;
 	struct wakeup_source *trx_wake_lock;
@@ -4444,6 +4449,7 @@ static void oplus_chg_wls_reset_variables(struct oplus_chg_wls *wls_dev) {
 	vote(wls_dev->fcc_votable, VERITY_VOTER, false, 0, false);
 	vote(wls_dev->fcc_votable, BCC_CURRENT_VOTER, false, 0, false);
 	vote(wls_dev->fcc_votable, BATT_BAL_VOTER, false, 0, false);
+	vote(wls_dev->fcc_votable, PARALLEL_VOTER, false, 0, false);
 	vote(wls_dev->fcc_votable, RX_ADAPTER_CURVE_VOTER, false, 0, false);
 	vote(wls_dev->fcc_votable, WLS_Q_VALUE_ERROR_VOTER, false, 0, false);
 	vote(wls_dev->fcc_votable, BAD_SUB_BTB_VOTER, false, 0, false);
@@ -13858,6 +13864,48 @@ static void oplus_chg_wls_subscribe_batt_bal_topic(struct oplus_mms *topic,
 	chg_info("batt_bal_curr_limit=%d\n", data.intval);
 }
 
+static void oplus_chg_wls_parallel_subs_callback(struct mms_subscribe *subs,
+						  enum mms_msg_type type, u32 id, bool sync)
+{
+	struct oplus_chg_wls *wls_dev = subs->priv_data;
+
+	switch (type) {
+	case MSG_TYPE_ITEM:
+		switch (id) {
+		case SWITCH_ITEM_CURR_LIMIT:
+			schedule_work(&wls_dev->parallel_curr_limit_work);
+			break;
+		default:
+			break;
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+static void oplus_chg_wls_subscribe_parallel_topic(struct oplus_mms *topic,
+						    void *prv_data)
+{
+	struct oplus_chg_wls *wls_dev = prv_data;
+	union mms_msg_data data = { 0 };
+
+	wls_dev->parallel_topic = topic;
+	wls_dev->parallel_subs =
+		oplus_mms_subscribe(wls_dev->parallel_topic, wls_dev,
+				    oplus_chg_wls_parallel_subs_callback, "chg_wls");
+	if (IS_ERR_OR_NULL(wls_dev->parallel_subs)) {
+		chg_err("subscribe parallel topic error, rc=%ld\n",
+			PTR_ERR(wls_dev->parallel_subs));
+		return;
+	}
+
+	oplus_mms_get_item_data(wls_dev->parallel_topic, SWITCH_ITEM_CURR_LIMIT, &data, true);
+	wls_dev->parallel_curr_limit_ibat = data.intval;
+	if (data.intval > 0)
+		schedule_work(&wls_dev->parallel_curr_limit_work);
+	chg_info("parallel_curr_limit_ibat=%d\n", wls_dev->parallel_curr_limit_ibat);
+}
 
 static void oplus_chg_wls_ui_soc_tx_fan_change_handler(struct oplus_chg_wls *wls_dev)
 {
@@ -14031,6 +14079,51 @@ static void oplus_chg_wls_batt_bal_curr_limit_work(struct work_struct *work)
 		vote(wls_dev->fcc_votable, BATT_BAL_VOTER, false, 0, false);
 	chg_info("set curr_limit = %d\n", curr_limit);
  */
+}
+
+static void oplus_chg_wls_parallel_curr_limit_work(struct work_struct *work)
+{
+	struct oplus_chg_wls *wls_dev =
+		container_of(work, struct oplus_chg_wls, parallel_curr_limit_work);
+	union mms_msg_data data = { 0 };
+	int target_curr;
+	int cp_ratio = 1;
+
+	if (wls_dev->parallel_topic == NULL) {
+		chg_err("parallel_topic not ready\n");
+		return;
+	}
+	oplus_mms_get_item_data(wls_dev->parallel_topic, SWITCH_ITEM_CURR_LIMIT, &data, false);
+	wls_dev->parallel_curr_limit_ibat = data.intval;
+	target_curr = wls_dev->parallel_curr_limit_ibat;
+
+	if (target_curr < 0) {
+		vote(wls_dev->fcc_votable, PARALLEL_VOTER, false, 0, false);
+		return;
+	}
+
+	/*
+	 * Convert parallel ibat limit to FCC vote by current WLS mode.
+	 * VOOC/SVOOC uses 2:1 CP path; BPP/EPP/EPP+/PD/TRX keeps 1:1.
+	 */
+	switch (wls_dev->wls_status.wls_type) {
+	case OPLUS_CHG_WLS_VOOC:
+	case OPLUS_CHG_WLS_SVOOC:
+		cp_ratio = 2;
+		break;
+	default:
+		cp_ratio = 1;
+		break;
+	}
+	target_curr /= cp_ratio;
+
+	if (target_curr > 0)
+		vote(wls_dev->fcc_votable, PARALLEL_VOTER, true, target_curr, false);
+	else
+		vote(wls_dev->fcc_votable, PARALLEL_VOTER, false, 0, false);
+	chg_info("parallel_curr_limit: type=%d cp_ratio=%d ibat=%d fcc_vote=%d\n",
+		 wls_dev->wls_status.wls_type, cp_ratio,
+		 wls_dev->parallel_curr_limit_ibat, target_curr);
 }
 
 static void oplus_chg_wls_err_handler_work(struct work_struct *work)
@@ -16262,6 +16355,7 @@ static int oplus_chg_wls_driver_probe(struct platform_device *pdev)
 	INIT_WORK(&wls_dev->fcc_gear_update_work, oplus_chg_wls_fcc_gear_update_work);
 	INIT_WORK(&wls_dev->cool_down_update_work, oplus_chg_wls_cool_down_update_work);
 	INIT_WORK(&wls_dev->batt_bal_curr_limit_work, oplus_chg_wls_batt_bal_curr_limit_work);
+	INIT_WORK(&wls_dev->parallel_curr_limit_work, oplus_chg_wls_parallel_curr_limit_work);
 	INIT_WORK(&wls_dev->adapter_curve_vote_work, oplus_chg_wls_adapter_curve_vote_work);
 	init_completion(&wls_dev->msg_ack);
 	init_completion(&wls_dev->nor_ic_ack);
@@ -16305,6 +16399,7 @@ static int oplus_chg_wls_driver_probe(struct platform_device *pdev)
 	oplus_mms_wait_topic("wired", oplus_chg_wls_subscribe_wired_topic, wls_dev);
 	oplus_mms_wait_topic("common", oplus_chg_wls_subscribe_comm_topic, wls_dev);
 	oplus_mms_wait_topic("batt_bal", oplus_chg_wls_subscribe_batt_bal_topic, wls_dev);
+	oplus_mms_wait_topic("parallel", oplus_chg_wls_subscribe_parallel_topic, wls_dev);
 	schedule_delayed_work(&wls_dev->wls_mms_init_work, 0);
 
 	if (wls_dev->dynamic_config.boot_quiet_t > 0) {

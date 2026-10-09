@@ -16,6 +16,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/scatterlist.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/swap.h>
 #include <linux/vmalloc.h>
@@ -24,6 +25,7 @@
 #include "mtk_page_pool.h"
 #include "mtk-deferred-free-helper.h"
 #include <uapi/linux/dma-buf.h>
+#include <uapi/linux/sched/types.h>
 
 #include <linux/iommu.h>
 #include "mtk_heap_priv.h"
@@ -86,6 +88,8 @@ struct system_heap_buffer {
 
 	/* private part for system heap */
 	struct mtk_deferred_freelist_item deferred_free;
+	unsigned int orders_count[NUM_ORDERS];
+	unsigned int frag_ratio;
 };
 
 static bool smmu_v3_enable;
@@ -290,6 +294,183 @@ static int fill_buffer_info(struct system_heap_buffer *buffer,
 	return 0;
 }
 
+/*******************************boost_freq start*******************************/
+#define RUN_TIMEOUT_NS		(2000000ULL) /* 2ms */
+
+#define BOOST_FLAG_NONE		(0)
+#define BOOST_FLAG_FREQ		(1 << 0)
+#define BOOST_FLAG_LOCK_CORES	(1 << 1)
+
+static void run_timeout_count(u64 start, u64 end, int boost_flag)
+{
+	if (mtk_dmabuf_sync_timeout_record_enable()) {
+		if (end - start > RUN_TIMEOUT_NS) {
+			mtk_dmabuf_inc_sync_timeout_cnt();
+			if (boost_flag && mtk_dmabuf_boost_enable())
+				mtk_dmabuf_inc_sync_timeout_cnt_boost();
+		}
+	}
+}
+
+static void buffer_init_orders_count(struct system_heap_buffer *buffer)
+{
+	for (int i = 0; i < NUM_ORDERS; i++)
+		buffer->orders_count[i] = 0;
+}
+
+static void buffer_update_orders_count(struct system_heap_buffer *buffer, struct page *page)
+{
+	unsigned int order;
+
+	order = compound_order(page);
+	if (order == orders[0])
+		buffer->orders_count[0]++;
+	else if (order == orders[1])
+		buffer->orders_count[1]++;
+	else if (order == orders[2])
+		buffer->orders_count[2]++;
+	else
+		pr_info("%s order:%d not supported\n", __func__, order);
+}
+
+static void buffer_calc_frag_ratio(struct system_heap_buffer *buffer)
+{
+	struct sg_table *table = &buffer->sg_table;
+	unsigned long size;
+
+	if (buffer->len < PAGE_SIZE)
+		size = PAGE_SIZE;
+	else
+		size = buffer->len;
+
+	buffer->frag_ratio = (table->nents * 100) / (size / PAGE_SIZE);
+}
+
+static bool need_boost_freq(struct system_heap_buffer *buffer)
+{
+	bool boost_freq = false;
+
+	boost_freq = buffer->len >= mtk_dmabuf_boost_size_min() &&
+		     buffer->len <= mtk_dmabuf_boost_size_max() &&
+		     buffer->frag_ratio > mtk_dmabuf_boost_frag_ratio();
+
+	return boost_freq;
+}
+
+static int __boost_flag(struct dma_buf *dmabuf, bool kip_uncached)
+{
+	struct system_heap_buffer *buffer = dmabuf->priv;
+	int boost_flag = BOOST_FLAG_NONE;
+
+	if (!mtk_dmabuf_boost_enable())
+		return BOOST_FLAG_NONE;
+
+	if (!is_mtk_mm_heap_dmabuf(dmabuf))
+		return BOOST_FLAG_NONE;
+
+	if (kip_uncached && buffer->uncached)
+		return BOOST_FLAG_NONE;
+
+	if (need_boost_freq(buffer))
+		boost_flag |= BOOST_FLAG_FREQ;
+
+	if (mtk_dmabuf_boost_lock_cores_enable())
+		boost_flag |= BOOST_FLAG_LOCK_CORES;
+
+	return boost_flag;
+}
+
+static int get_boost_flag(struct dma_buf *dmabuf)
+{
+	return __boost_flag(dmabuf, true);
+}
+
+static inline int rt_policy(int policy)
+{
+	return policy == SCHED_FIFO || policy == SCHED_RR;
+}
+
+static int sched_set(struct dma_buf *dmabuf, bool boost_freq)
+{
+	struct task_struct *task = current;
+	struct sched_attr attr = {};
+	int ret;
+
+	attr.sched_policy = task->policy;
+	attr.sched_flags =
+		SCHED_FLAG_KEEP_ALL |
+		SCHED_FLAG_UTIL_CLAMP |
+		SCHED_FLAG_RESET_ON_FORK;
+
+	if (boost_freq) {
+		attr.sched_util_min = mtk_dmabuf_boost_sched_min();
+		attr.sched_util_max = mtk_dmabuf_boost_sched_max();
+	} else {
+		attr.sched_util_min = -1;
+		attr.sched_util_max = -1;
+	}
+
+	if (rt_policy(task->policy))
+		attr.sched_priority = task->rt_priority;
+
+	ret = sched_setattr_nocheck(task, &attr);
+	if (ret) {
+		pr_info("%s: boost_freq:%d sched_setattr_nocheck failed: %d\n",
+			__func__, boost_freq, ret);
+	}
+
+	return ret;
+}
+
+static int set_affinity(int r_cpu_mask)
+{
+	struct cpumask new_mask;
+	int cpu, ret;
+
+	cpumask_clear(&new_mask);
+	for_each_possible_cpu(cpu) {
+		if (r_cpu_mask & (1 << cpu))
+			cpumask_set_cpu(cpu, &new_mask);
+	}
+
+	ret = set_cpus_allowed_ptr(current, &new_mask);
+	if (ret) {
+		pr_info("%s: r_cpu_mask:%d set_cpus_allowed_ptr failed: %d\n",
+			__func__, r_cpu_mask, ret);
+	}
+
+	return ret;
+}
+
+static int get_boost_freq(struct dma_buf *dmabuf, int boost_flag)
+{
+	int ret = 0;
+
+	/* lock to medium cores */
+	if ((boost_flag & BOOST_FLAG_FREQ) && (boost_flag & BOOST_FLAG_LOCK_CORES))
+		ret = set_affinity(0x70);
+
+	/* boost frequency */
+	if (boost_flag & BOOST_FLAG_FREQ)
+		ret |= sched_set(dmabuf, true);
+
+	return ret;
+}
+
+static int put_boost_freq(struct dma_buf *dmabuf, int boost_flag)
+{
+	int ret = 0;
+
+	if ((boost_flag & BOOST_FLAG_FREQ) && (boost_flag & BOOST_FLAG_LOCK_CORES))
+		ret = set_affinity(0xff);
+
+	if (boost_flag & BOOST_FLAG_FREQ)
+		ret |= sched_set(dmabuf, false);
+
+	return ret;
+}
+/*******************************boost_freq end*******************************/
+
 static int system_heap_attach(struct dma_buf *dmabuf,
 			      struct dma_buf_attachment *attachment)
 {
@@ -338,7 +519,7 @@ static void system_heap_detach(struct dma_buf *dmabuf,
 	kfree(a);
 }
 
-static struct sg_table *mtk_mm_heap_map_dma_buf(struct dma_buf_attachment *attachment,
+static struct sg_table *__mtk_mm_heap_map_dma_buf(struct dma_buf_attachment *attachment,
 						enum dma_data_direction direction)
 {
 	struct dma_heap_attachment *a = attachment->priv;
@@ -413,6 +594,27 @@ static struct sg_table *mtk_mm_heap_map_dma_buf(struct dma_buf_attachment *attac
 	return table;
 }
 
+static struct sg_table *mtk_mm_heap_map_dma_buf(struct dma_buf_attachment *attachment,
+						enum dma_data_direction direction)
+{
+	struct dma_buf *dmabuf = attachment->dmabuf;
+	int boost_flag = BOOST_FLAG_NONE;
+	struct sg_table *table;
+	u64 start, end;
+
+	if (!(attachment->dma_map_attrs & DMA_ATTR_SKIP_CPU_SYNC))
+		boost_flag = get_boost_flag(dmabuf);
+
+	start = sched_clock();
+	get_boost_freq(dmabuf, boost_flag);
+	table = __mtk_mm_heap_map_dma_buf(attachment, direction);
+	put_boost_freq(dmabuf, boost_flag);
+	end = sched_clock();
+	run_timeout_count(start, end, boost_flag);
+
+	return table;
+}
+
 static struct sg_table *system_heap_map_dma_buf(struct dma_buf_attachment *attachment,
 						enum dma_data_direction direction)
 {
@@ -451,8 +653,17 @@ static void system_heap_unmap_dma_buf(struct dma_buf_attachment *attachment,
 	 * system heap: unmap it every time
 	 */
 	if (is_mtk_mm_heap_dmabuf(buf) && fwspec) {
-		if (!(attr & DMA_ATTR_SKIP_CPU_SYNC))
+		if (!(attr & DMA_ATTR_SKIP_CPU_SYNC)) {
+			int boost_flag = get_boost_flag(buf);
+			u64 start, end;
+
+			start = sched_clock();
+			get_boost_freq(buf, boost_flag);
 			dma_sync_sgtable_for_cpu(attachment->dev, table, direction);
+			put_boost_freq(buf, boost_flag);
+			end = sched_clock();
+			run_timeout_count(start, end, boost_flag);
+		}
 		return;
 	}
 
@@ -464,8 +675,13 @@ static int system_heap_dma_buf_begin_cpu_access(struct dma_buf *dmabuf,
 {
 	struct system_heap_buffer *buffer = dmabuf->priv;
 	struct dma_heap_attachment *a;
+	int boost_flag;
+	u64 start, end;
 
 	mutex_lock(&buffer->lock);
+	start = sched_clock();
+	boost_flag = get_boost_flag(dmabuf);
+	get_boost_freq(dmabuf, boost_flag);
 
 	if (buffer->vmap_cnt)
 		invalidate_kernel_vmap_range(buffer->vaddr, buffer->len);
@@ -477,6 +693,10 @@ static int system_heap_dma_buf_begin_cpu_access(struct dma_buf *dmabuf,
 			dma_sync_sgtable_for_cpu(a->dev, a->table, direction);
 		}
 	}
+
+	put_boost_freq(dmabuf, boost_flag);
+	end = sched_clock();
+	run_timeout_count(start, end, boost_flag);
 	mutex_unlock(&buffer->lock);
 
 	return 0;
@@ -487,8 +707,13 @@ static int system_heap_dma_buf_end_cpu_access(struct dma_buf *dmabuf,
 {
 	struct system_heap_buffer *buffer = dmabuf->priv;
 	struct dma_heap_attachment *a;
+	int boost_flag;
+	u64 start, end;
 
 	mutex_lock(&buffer->lock);
+	start = sched_clock();
+	boost_flag = get_boost_flag(dmabuf);
+	get_boost_freq(dmabuf, boost_flag);
 
 	if (buffer->vmap_cnt)
 		flush_kernel_vmap_range(buffer->vaddr, buffer->len);
@@ -500,6 +725,10 @@ static int system_heap_dma_buf_end_cpu_access(struct dma_buf *dmabuf,
 			dma_sync_sgtable_for_device(a->dev, a->table, direction);
 		}
 	}
+
+	put_boost_freq(dmabuf, boost_flag);
+	end = sched_clock();
+	run_timeout_count(start, end, boost_flag);
 	mutex_unlock(&buffer->lock);
 
 	return 0;
@@ -1119,6 +1348,7 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 	buffer->heap = heap;
 	buffer->len = len;
 	buffer->uncached = uncached;
+	buffer_init_orders_count(buffer);
 
 	INIT_LIST_HEAD(&pages);
 	i = 0;
@@ -1166,9 +1396,11 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 	sg = table->sgl;
 	list_for_each_entry_safe(page, tmp_page, &pages, lru) {
 		sg_set_page(sg, page, page_size(page), 0);
+		buffer_update_orders_count(buffer, page);
 		sg = sg_next(sg);
 		list_del(&page->lru);
 	}
+	buffer_calc_frag_ratio(buffer);
 
 	mutex_init(&buffer->map_lock);
 	/* add alloc pid & tid info */
@@ -1186,6 +1418,7 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 	exp_info.size = buffer->len;
 	exp_info.flags = fd_flags;
 	exp_info.priv = buffer;
+
 	dmabuf = dma_buf_export(&exp_info);
 	if (IS_ERR(dmabuf)) {
 		ret = PTR_ERR(dmabuf);
@@ -1206,8 +1439,16 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 	 * unmap it now so we don't get corruption later on.
 	 */
 	if (buffer->uncached) {
+		int boost_flag = __boost_flag(dmabuf, false);
+		u64 start, end;
+
+		start = sched_clock();
+		get_boost_freq(dmabuf, boost_flag);
 		dma_map_sgtable(dma_heap_get_dev(heap), table, DMA_BIDIRECTIONAL, 0);
-		dma_unmap_sgtable(dma_heap_get_dev(heap), table, DMA_BIDIRECTIONAL, 0);
+		dma_unmap_sgtable(dma_heap_get_dev(heap), table, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+		put_boost_freq(dmabuf, boost_flag);
+		end = sched_clock();
+		run_timeout_count(start, end, boost_flag);
 	}
 
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_OSVELTE)

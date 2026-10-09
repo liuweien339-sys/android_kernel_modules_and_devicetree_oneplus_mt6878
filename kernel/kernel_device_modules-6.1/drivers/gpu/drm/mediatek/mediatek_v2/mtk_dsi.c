@@ -11276,7 +11276,11 @@ skip_change_mipi:
 	if (dsi->ext && dsi->ext->funcs && dsi->ext->funcs->mode_switch_hs) {
 		dsi->ext->funcs->mode_switch_hs(dsi->panel,
 			&dsi->conn, dsi, src_mode, dst_mode, AFTER_DSI_POWERON, mtk_dsi_cmdq_pack_gce);
-		if (mtk_crtc->panel_ext->params->oplus_mipi_switch_waite_frame) {
+		/* only wait TE when mode switch involves 144Hz */
+		if (mtk_crtc && mtk_crtc->panel_ext && mtk_crtc->panel_ext->params
+			&& mtk_crtc->panel_ext->params->oplus_mipi_switch_waite_frame
+			&& (drm_mode_vrefresh(old_mode) == 144
+				|| drm_mode_vrefresh(adjust_mode) == 144)) {
 			mtk_crtc_pkt_create(&cmdq_handle3, &mtk_crtc->base,
 			mtk_crtc->gce_obj.client[CLIENT_CFG]);
 			cmdq_pkt_clear_event(cmdq_handle3,
@@ -11328,7 +11332,10 @@ skip_change_mipi:
 		mtk_crtc_pkt_create(&cmdq_handle2, &mtk_crtc->base,
 			mtk_crtc->gce_obj.client[CLIENT_CFG]);
 		mtk_dsi_poll_for_idle(dsi, cmdq_handle2);
-		if (mtk_crtc->panel_ext->params->oplus_mipi_switch_waite_frame) {
+		/* only wait TE when mode switch involves 144Hz */
+		if (mtk_crtc->panel_ext->params->oplus_mipi_switch_waite_frame
+			&& (drm_mode_vrefresh(old_mode) == 144
+				|| drm_mode_vrefresh(adjust_mode) == 144)) {
 			cmdq_pkt_clear_event(cmdq_handle2,
 							mtk_crtc->gce_obj.event[EVENT_TE]);
 			if (mtk_drm_lcm_is_connect(mtk_crtc))

@@ -9416,6 +9416,13 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 		pinfo->wd0_detect = noti->wd0_state.wd0;
 		pr_err("%s wd0 = %d\n", __func__, noti->wd0_state.wd0);
 		schedule_delayed_work(&wd0_detect_work, msecs_to_jiffies(CCDETECT_DELAY_MS));
+
+		if (g_oplus_chip && g_oplus_chip->usb_psy) {
+			power_supply_changed(g_oplus_chip->usb_psy);
+			if (pinfo->wd0_detect == 0) {
+				oplus_usbtemp_recover_cc_open();
+			}
+		}
 		break;
 
 	case TCP_NOTIFY_SOURCE_VBUS:

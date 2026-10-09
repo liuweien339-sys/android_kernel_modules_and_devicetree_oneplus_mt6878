@@ -62,6 +62,14 @@ struct rwsem_waiter {
 	bool handoff_set;
 };
 
+/* RWSEM Priority Optimization */
+enum rwsem_process_type {
+	RWSEM_PROCESS_NORMAL = 0,
+	RWSEM_PROCESS_UX = 1,
+	RWSEM_PROCESS_RT = 2,
+	RWSEM_PROCESS_MAX
+};
+
 #define LK_MUTEX_ENABLE         (1 << 0)
 #define LK_RWSEM_ENABLE         (1 << 1)
 #define LK_FUTEX_ENABLE         (1 << 2)
@@ -69,9 +77,15 @@ struct rwsem_waiter {
 #define LK_PIFUTEX_ENABLE       (1 << 4)
 #define LK_PROTECT_ENABLE	(1 << 5)
 #define LK_RWSEM_RSPIN_ENABLE   (1 << 6)
-#define LK_MONITOR_ENABLE (1 << 6)
+#define LK_MONITOR_ENABLE       (1 << 7)
+#define LK_PCPU_RWSEM_RT_ENABLE (1 << 8)
+#define LK_RWSEM_PRIORITY_ENABLE (1 << 9)
+#define LK_LAZY_PREEMPTION_ENABLE (1 << 10)
+#define LK_LOCK_BOOST_ENABLE      (1 << 11)
 #define LK_FEATURE_MASK (LK_MUTEX_ENABLE | LK_RWSEM_ENABLE | LK_FUTEX_ENABLE | \
-								LK_OSQ_ENABLE | LK_PROTECT_ENABLE | LK_MONITOR_ENABLE)
+								LK_OSQ_ENABLE | LK_PROTECT_ENABLE | LK_MONITOR_ENABLE | \
+								LK_PCPU_RWSEM_RT_ENABLE | LK_RWSEM_PRIORITY_ENABLE | \
+								LK_LAZY_PREEMPTION_ENABLE | LK_LOCK_BOOST_ENABLE)
 
 #ifdef CONFIG_OPLUS_LOCKING_MONITOR
 /*
@@ -94,6 +108,15 @@ struct rwsem_waiter {
 
 extern unsigned int g_opt_enable;
 extern unsigned int g_opt_debug;
+extern unsigned int lazy_debug_enable;
+
+#define SCHED_PREEMPT_DELAY_DEFAULT_US	5000
+#define SCHED_PREEMPT_DELAY_MAX_US	50000
+
+extern unsigned int sysctl_sched_preempt_delay_us;
+extern int sysctl_lock_boost_debug_enable;
+extern int sysctl_lock_boost_yield_to_rt;
+extern unsigned int sysctl_lock_boost_rt_yield_ms;
 
 static inline bool locking_opt_enable(unsigned int enable)
 {
@@ -121,6 +144,7 @@ static inline bool locking_opt_debug(int debug)
 	return g_opt_debug & debug;
 }
 
+void register_percpu_rwsem_vendor_hooks(void);
 void register_rwsem_vendor_hooks(void);
 void register_mutex_vendor_hooks(void);
 void register_futex_vendor_hooks(void);
@@ -128,11 +152,14 @@ void register_monitor_vendor_hooks(void);
 #ifdef CONFIG_OPLUS_LOCKING_PIFUTEX
 void register_rtmutex_vendor_hooks(void);
 #endif
+void register_lock_boost_vendor_hooks(void);
 void lk_sysfs_init(void);
 #ifdef CONFIG_OPLUS_LOCKING_MONITOR
 int kern_lstat_init(void);
 #endif
+void register_lazy_vendor_hooks(void);
 
+void unregister_percpu_rwsem_vendor_hooks(void);
 void unregister_rwsem_vendor_hooks(void);
 void unregister_mutex_vendor_hooks(void);
 void unregister_futex_vendor_hooks(void);
@@ -140,10 +167,12 @@ void unregister_monitor_vendor_hooks(void);
 #ifdef CONFIG_OPLUS_LOCKING_PIFUTEX
 void unregister_rtmutex_vendor_hooks(void);
 #endif
+void unregister_lock_boost_vendor_hooks(void);
 void lk_sysfs_exit(void);
 #ifdef CONFIG_OPLUS_LOCKING_MONITOR
 void kern_lstat_exit(void);
 #endif
+void unregister_lazy_vendor_hooks(void);
 
 #ifdef CONFIG_LOCKING_PROTECT
 int sched_assist_locking_init(void);

@@ -646,6 +646,242 @@ out:
 }
 #endif
 
+/* RWSEM priority reader bypass: per-type wait thresholds (jiffies), counters, hook. */
+
+static unsigned long rwsem_priority_wait_thresholds[RWSEM_PROCESS_MAX];
+
+static int rwsem_priority_normal_threshold = 16; /* ms */
+static int rwsem_priority_ux_threshold = 8;
+module_param(rwsem_priority_normal_threshold, int, 0644);
+module_param(rwsem_priority_ux_threshold, int, 0644);
+
+static atomic64_t rwsem_priority_bypass_count = ATOMIC64_INIT(0);
+static atomic64_t rwsem_priority_blocked_count = ATOMIC64_INIT(0);
+static atomic64_t rwsem_priority_attempt_count = ATOMIC64_INIT(0);
+
+static enum rwsem_process_type rwsem_get_process_type(struct task_struct *task)
+{
+	if (!task)
+		return RWSEM_PROCESS_NORMAL;
+
+	if (rt_prio(task->prio))
+		return RWSEM_PROCESS_RT;
+
+	if (test_set_inherit_ux(task))
+		return RWSEM_PROCESS_UX;
+
+	return RWSEM_PROCESS_NORMAL;
+}
+
+static void rwsem_init_wait_thresholds(void)
+{
+	rwsem_priority_wait_thresholds[RWSEM_PROCESS_NORMAL] = msecs_to_jiffies(rwsem_priority_normal_threshold);
+	rwsem_priority_wait_thresholds[RWSEM_PROCESS_UX] = msecs_to_jiffies(rwsem_priority_ux_threshold);
+	rwsem_priority_wait_thresholds[RWSEM_PROCESS_RT] = 0;
+}
+
+static void rwsem_update_wait_thresholds(void)
+{
+	rwsem_priority_wait_thresholds[RWSEM_PROCESS_NORMAL] = msecs_to_jiffies(rwsem_priority_normal_threshold);
+	rwsem_priority_wait_thresholds[RWSEM_PROCESS_UX] = msecs_to_jiffies(rwsem_priority_ux_threshold);
+	rwsem_priority_wait_thresholds[RWSEM_PROCESS_RT] = 0;
+}
+
+static unsigned long rwsem_get_wait_threshold(enum rwsem_process_type type)
+{
+	if (type >= RWSEM_PROCESS_MAX)
+		return 0;
+	return rwsem_priority_wait_thresholds[type];
+}
+
+/*
+ * Allow bypass if head waiter is a writer, reader outranks writer, and the
+ * writer has not waited longer than its class threshold (RT writer => 0).
+ */
+static bool rwsem_priority_check_allowed(struct rw_semaphore *sem, struct task_struct *reader)
+{
+	struct rwsem_waiter *first_waiter;
+	struct task_struct *writer;
+	enum rwsem_process_type reader_type, writer_type;
+	unsigned long wait_time;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&sem->wait_lock, flags);
+	if (list_empty(&sem->wait_list))
+		goto out_false;
+
+	first_waiter = rwsem_first_waiter(sem);
+	if (!first_waiter)
+		goto out_false;
+
+	if (first_waiter->type != RWSEM_WAITING_FOR_WRITE)
+		goto out_false;
+
+	writer = first_waiter->task;
+	if (!writer)
+		goto out_false;
+
+	reader_type = rwsem_get_process_type(reader);
+	writer_type = rwsem_get_process_type(writer);
+
+	if (reader_type <= writer_type)
+		goto out_false;
+
+	/* Writer waited long enough: deny bypass (fairness) */
+	wait_time = jiffies - first_waiter->timeout;
+	if (wait_time > rwsem_get_wait_threshold(writer_type))
+		goto out_false;
+
+	raw_spin_unlock_irqrestore(&sem->wait_lock, flags);
+	return true;
+out_false:
+	raw_spin_unlock_irqrestore(&sem->wait_lock, flags);
+	return false;
+}
+
+/* Trace: android_vh_rwsem_read_trylock_failed - optional fast-path for priority readers. */
+static void android_vh_rwsem_read_trylock_failed_handler(void *unused,
+	struct rw_semaphore *sem, long *cntp, int *ret)
+{
+	static bool initialized = false;
+	long count, tmp;
+	bool is_rwsem_read_trylock_path;
+
+	if (unlikely(!locking_opt_enable(LK_RWSEM_PRIORITY_ENABLE)))
+		return;
+
+	if (unlikely(!initialized)) {
+		rwsem_init_wait_thresholds();
+		initialized = true;
+	}
+
+	if (!ret)
+		return;
+
+	/* cntp set: rwsem_read_trylock (count includes bias); NULL: __down_read_trylock */
+	is_rwsem_read_trylock_path = (cntp != NULL);
+
+	if (is_rwsem_read_trylock_path)
+		count = *cntp;
+	else
+		count = atomic_long_read(&sem->count);
+
+	if (count & RWSEM_WRITER_MASK)
+		return;
+
+	if (!(count & RWSEM_READER_MASK))
+		return;
+
+	if (!(count & RWSEM_FLAG_WAITERS))
+		return;
+
+	rwsem_update_wait_thresholds();
+
+	atomic64_inc(&rwsem_priority_attempt_count);
+
+	if (rwsem_priority_check_allowed(sem, current)) {
+		if (is_rwsem_read_trylock_path) {
+			*ret = 1;
+		} else {
+			tmp = count;
+			if (atomic_long_try_cmpxchg_acquire(&sem->count, &tmp, tmp + RWSEM_READER_BIAS))
+				*ret = 1;
+			else
+				*ret = 0;
+		}
+		if (*ret == 1) {
+			atomic64_inc(&rwsem_priority_bypass_count);
+			pr_info("Task %d rwsem reader bypassed for sem %p\n", current->pid, sem);
+		} else {
+			enum rwsem_process_type reader_type = rwsem_get_process_type(current);
+			if (reader_type == RWSEM_PROCESS_RT || reader_type == RWSEM_PROCESS_UX) {
+				atomic64_inc(&rwsem_priority_blocked_count);
+			}
+		}
+	}
+}
+
+extern struct proc_dir_entry *d_oplus_locking;
+
+static int rwsem_priority_stats_show(struct seq_file *m, void *v)
+{
+	u64 bypass_count = atomic64_read(&rwsem_priority_bypass_count);
+	u64 blocked_count = atomic64_read(&rwsem_priority_blocked_count);
+	u64 attempt_count = atomic64_read(&rwsem_priority_attempt_count);
+	int bypass_rate = attempt_count ? (bypass_count * 100) / attempt_count : 0;
+	int blocked_rate = attempt_count ? (blocked_count * 100) / attempt_count : 0;
+
+	seq_printf(m, "RWSEM Priority Reader Statistics\n");
+	seq_printf(m, "================================\n");
+	seq_printf(m, "Feature Status: %s\n",
+		   locking_opt_enable(LK_RWSEM_PRIORITY_ENABLE) ? "Enabled" : "Disabled");
+	seq_printf(m, "\n");
+
+	seq_printf(m, "Priority Reader Bypass Count:  %llu\n", bypass_count);
+	seq_printf(m, "Priority Reader Blocked Count: %llu\n", blocked_count);
+	seq_printf(m, "Total Priority Attempts:       %llu\n", attempt_count);
+	seq_printf(m, "Bypass Success Rate:           %d%%\n", bypass_rate);
+	seq_printf(m, "Blocked Priority Rate:         %d%%\n", blocked_rate);
+	seq_printf(m, "\n");
+
+	if (attempt_count > 0) {
+		seq_printf(m, "Performance Analysis:\n");
+		seq_printf(m, "  - Priority tasks attempted lock: %llu times\n", attempt_count);
+		seq_printf(m, "  - Successful bypasses: %llu times (reduced latency)\n", bypass_count);
+		seq_printf(m, "  - Blocked priority tasks: %llu times (normal behavior)\n", blocked_count);
+		seq_printf(m, "  - Overall effectiveness: %d%% of priority tasks benefited\n", bypass_rate);
+		seq_printf(m, "  - Blocked priority rate: %d%% of priority attempts\n", blocked_rate);
+	}
+
+	seq_printf(m, "\nConfiguration:\n");
+	seq_printf(m, "  - Normal process wait threshold: %d ms\n", rwsem_priority_normal_threshold);
+	seq_printf(m, "  - UX process wait threshold: %d ms\n", rwsem_priority_ux_threshold);
+	seq_printf(m, "  - RT process wait threshold: 0 ms (no optimization)\n");
+
+	seq_printf(m, "\nLast Updated: %lu jiffies\n", jiffies);
+
+	return 0;
+}
+
+static int rwsem_priority_stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, rwsem_priority_stats_show, NULL);
+}
+
+static const struct proc_ops rwsem_priority_stats_proc_ops = {
+	.proc_open = rwsem_priority_stats_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+static int create_rwsem_priority_proc_entry(void)
+{
+	struct proc_dir_entry *entry;
+
+	if (!d_oplus_locking) {
+		pr_err("d_oplus_locking directory not created yet\n");
+		return -ENOENT;
+	}
+
+	entry = proc_create("rwsem_priority_stats", 0444, d_oplus_locking, &rwsem_priority_stats_proc_ops);
+	if (!entry) {
+		pr_err("Failed to create rwsem_priority_stats proc entry\n");
+		return -ENOMEM;
+	}
+
+	pr_info("RWSEM priority stats proc entry created: /proc/oplus_locking/rwsem_priority_stats\n");
+	return 0;
+}
+
+static void remove_rwsem_priority_proc_entry(void)
+{
+	if (d_oplus_locking) {
+		remove_proc_entry("rwsem_priority_stats", d_oplus_locking);
+		pr_info("RWSEM priority stats proc entry removed\n");
+	}
+}
+
 void register_rwsem_vendor_hooks(void)
 {
 #ifdef CONFIG_OPLUS_LOCKING_OSQ
@@ -666,6 +902,9 @@ void register_rwsem_vendor_hooks(void)
 	register_trace_android_vh_rwsem_direct_rsteal(android_vh_rwsem_direct_rsteal_handler, NULL);
 	register_trace_android_vh_rwsem_optimistic_rspin(android_vh_rwsem_optimistic_rspin_handler, NULL);
 #endif
+	register_trace_android_vh_rwsem_read_trylock_failed(android_vh_rwsem_read_trylock_failed_handler, NULL);
+	if (create_rwsem_priority_proc_entry())
+		pr_err("Failed to create rwsem_priority proc entry, but hooks registered\n");
 }
 
 void unregister_rwsem_vendor_hooks(void)
@@ -685,4 +924,7 @@ void unregister_rwsem_vendor_hooks(void)
 	unregister_trace_android_vh_rwsem_direct_rsteal(android_vh_rwsem_direct_rsteal_handler, NULL);
 	unregister_trace_android_vh_rwsem_optimistic_rspin(android_vh_rwsem_optimistic_rspin_handler, NULL);
 #endif
+	unregister_trace_android_vh_rwsem_read_trylock_failed(android_vh_rwsem_read_trylock_failed_handler, NULL);
+
+	remove_rwsem_priority_proc_entry();
 }

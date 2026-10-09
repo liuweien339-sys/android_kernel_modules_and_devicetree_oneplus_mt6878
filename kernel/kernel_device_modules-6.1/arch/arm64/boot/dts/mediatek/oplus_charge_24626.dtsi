@@ -457,6 +457,7 @@
 					OPLUS_IC_FUNC_CP_SET_ADC_ENABLE
 					OPLUS_IC_FUNC_CP_WATCHDOG_ENABLE
 					OPLUS_IC_FUNC_CP_SET_UCP_DISABLE
+					OPLUS_IC_FUNC_CP_SET_SSTIMEOUT_UCP_ENABLE
 				>;
 				virqs = <
 					OPLUS_IC_VIRQ_ERR
@@ -537,7 +538,13 @@
 	};
 };
 
+&mt6375_chg {
+	support_icl_optimization;
+};
+
 &lk_charger {
+	support_chg_time_cnt;
+	support_icl_optimization;
 	en_vol_ctrl_vibrate = <3200>;
 	support_tuv_authentication;
 	charger_no_wiress;
@@ -634,6 +641,9 @@
 		oplus,voocphy_ic = <&oplus_virtual_vphy>;
 		oplus,topic-update-interval = <10000>;
 		oplus,support_subboard_ntc;
+		oplus,fcl_support;
+		oplus,fcl_index = <1>;
+		oplus,vb_offset = <0>;
 
 		oplus_virtual_gauge: oplus,virtual_gauge {
 			compatible = "oplus,virtual_gauge";
@@ -755,6 +765,15 @@
 		oplus,gauge_stuck_time = <50>;
 		oplus,smooth_switch;
 		oplus,reserve_chg_soc = <2>;
+		oplus,ui_soc_smooth_table = <
+		    (-1) (-1) (-1) (-1) (-1)
+		     55  (-1) (-1) (-1) (-1)
+		     20   39  (-1) (-1) (-1)
+		     29   53   74  (-1) (-1)
+		     25   43   60   78  (-1)
+		     22   36   50   64   78
+		>;
+		oplus_spec,batt_full_time = <300>;
 	};
 
 	oplus_monitor: oplus,monitor {

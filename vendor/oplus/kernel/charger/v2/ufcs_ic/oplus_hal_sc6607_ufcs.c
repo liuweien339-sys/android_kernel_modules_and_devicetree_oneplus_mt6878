@@ -43,7 +43,7 @@
 #include <oplus_chg_monitor.h>
 #include <oplus_chg_module.h>
 #include "oplus_hal_sc6607_ufcs.h"
-#include "../charger_ic/oplus_hal_sc6607.h"
+#include "../voocphy/oplus_voocphy.h"
 
 struct sc6607_ufcs {
 	struct device *dev;
@@ -61,9 +61,9 @@ struct sc6607_ufcs {
 	struct oplus_mms *err_topic;
 	struct mms_subscribe *err_subs;
 	struct work_struct ufcs_regdump_work;
-	struct sc6607 *sc6607_buck;
-	struct delayed_work get_buck_info_work;
-	int found_buck_client_count;
+	struct oplus_voocphy_manager *voocphy;
+	struct delayed_work get_voocphy_client_work;
+	int found_voocphy_client_count;
 };
 
 #define ERR_MSG_BUF	PAGE_SIZE
@@ -260,6 +260,22 @@ static int sc6607_ufcs_init(struct ufcs_dev *ufcs)
 	return 0;
 }
 
+static int sc6607_ufcs_get_adc_value(struct sc6607_ufcs *chip)
+{
+	struct oplus_voocphy_manager *voocphy;
+
+	if (!chip)
+		return -EINVAL;
+
+	voocphy = chip->voocphy;
+	if (voocphy == NULL)
+		return -EINVAL;
+
+	if (voocphy->ops && voocphy->ops->update_data)
+		voocphy->ops->update_data(voocphy);
+	return 0;
+}
+
 static int sc6607_ufcs_write_msg(struct ufcs_dev *ufcs, unsigned char *buf, int len)
 {
 	int rc;
@@ -272,27 +288,23 @@ static int sc6607_ufcs_write_msg(struct ufcs_dev *ufcs, unsigned char *buf, int 
 	if (!chip)
 		return -EINVAL;
 
-	if (chip->sc6607_buck)
-		mutex_lock(&chip->sc6607_buck->adc_read_lock);
 	rc = sc6607_write_byte(chip, SC6607_ADDR_TX_LENGTH, len);
 	if (rc < 0) {
 		chg_err("write tx buf len error, rc=%d\n", rc);
-		goto err;
+		return rc;
 	}
 	rc = sc6607_write_data(chip, SC6607_ADDR_TX_BUFFER0, len, buf);
 	if (rc < 0) {
 		chg_err("write tx buf error, rc=%d\n", rc);
-		goto err;
+		return rc;
 	}
 	rc = sc6607_write_bit_mask(chip, SC6607_ADDR_UFCS_CTRL0, SC6607_MASK_SND_CMP, SC6607_CMD_SND_CMP);
 	if (rc < 0) {
 		chg_err("write tx buf send cmd error, rc=%d\n", rc);
-		goto err;
+		return rc;
 	}
 	usleep_range(4000, 4000);
-err:
-	if (chip->sc6607_buck)
-		mutex_unlock(&chip->sc6607_buck->adc_read_lock);
+	sc6607_ufcs_get_adc_value(chip);
 	return rc;
 }
 
@@ -390,6 +402,23 @@ static int sc6607_ufcs_set_baud_rate(struct ufcs_dev *ufcs, enum ufcs_baud_rate 
 	return rc;
 }
 
+static int sc6607_set_ufcs_enable(struct sc6607_ufcs *chip, bool enable)
+{
+	struct oplus_voocphy_manager *voocphy;
+
+	if (!chip)
+		return -EINVAL;
+
+	voocphy = chip->voocphy;
+	if (voocphy == NULL)
+		return -EINVAL;
+
+	if (voocphy->ops && voocphy->ops->set_ufcs_enable)
+		voocphy->ops->set_ufcs_enable(voocphy, enable);
+
+	return 0;
+}
+
 static int sc6607_ufcs_enable(struct ufcs_dev *ufcs)
 {
 	u8 addr_buf[SC6607_ENABLE_REG_NUM] = {
@@ -410,13 +439,13 @@ static int sc6607_ufcs_enable(struct ufcs_dev *ufcs)
 
 	chip = ufcs->drv_data;
 
-	if (chip->sc6607_buck && chip->sc6607_buck->is_sc6607a)
-		sc6607a_set_dpdm_ctrl(chip->sc6607_buck, true);
+	sc6607_set_ufcs_enable(chip, true);
 
 	for (i = 0; i < SC6607_ENABLE_REG_NUM; i++) {
 		rc = sc6607_write_byte(chip, addr_buf[i], cmd_buf[i]);
 		if (rc < 0) {
 			chg_err("write i2c failed!\n");
+			sc6607_set_ufcs_enable(chip, false);
 			return rc;
 		}
 	}
@@ -445,11 +474,11 @@ static int sc6607_ufcs_disable(struct ufcs_dev *ufcs)
 	rc = sc6607_write_byte(chip, SC6607_ADDR_UFCS_CTRL0, SC6607_CMD_DIS_CHIP);
 	if (rc < 0) {
 		chg_err("write i2c failed\n");
+		sc6607_set_ufcs_enable(chip, false);
 		return rc;
 	}
 
-	if (chip->sc6607_buck && chip->sc6607_buck->is_sc6607a)
-		sc6607a_set_dpdm_ctrl(chip->sc6607_buck, false);
+	sc6607_set_ufcs_enable(chip, false);
 
 	return 0;
 }
@@ -522,6 +551,39 @@ static int sc6607_ufcs_event_handler(struct ufcs_dev *ufcs)
 	sc6607_retrieve_reg_flags(chip);
 	rc = ufcs_msg_handler(ufcs);
 	return rc;
+}
+
+static int sc6607_retrieve_flags(struct ufcs_dev *ufcs)
+{
+	int rc = 0;
+	int err_type = 0;
+	struct sc6607_ufcs *chip;
+	struct oplus_voocphy_manager *voocphy;
+
+	if (!ufcs || !ufcs->drv_data)
+		return -EINVAL;
+
+	chip = ufcs->drv_data;
+
+	voocphy = chip->voocphy;
+	if (voocphy == NULL)
+		return -EINVAL;
+
+	if (voocphy->ops && voocphy->ops->get_int_value &&
+	    voocphy->ops->get_cp_error_type && voocphy->ops->upload_cp_error) {
+		voocphy->ops->get_int_value(voocphy);
+		rc = voocphy->ops->get_cp_error_type(voocphy, &err_type);
+		if (rc == 0)
+			rc = voocphy->ops->upload_cp_error(voocphy, err_type);
+	}
+
+	return rc;
+}
+
+static int sc6607_cp_reset_dpdm(struct ufcs_dev *ufcs)
+{
+	/* do nothing */
+	return 0;
 }
 
 static void sc6607_ufcs_regdump_work(struct work_struct *work)
@@ -611,6 +673,8 @@ static struct ufcs_dev_ops ufcs_ops = {
 	.enable = sc6607_ufcs_enable,
 	.disable = sc6607_ufcs_disable,
 	.irq_event_handler = sc6607_ufcs_event_handler,
+	.retrieve_flags = sc6607_retrieve_flags,
+	.reset_dpdm = sc6607_cp_reset_dpdm,
 };
 
 static int sc6607_charger_choose(struct sc6607_ufcs *chip)
@@ -682,31 +746,24 @@ static struct regmap_config sc6607_regmap_config = {
 	.volatile_reg = sc6607_is_volatile_reg,
 };
 
-static int find_buck_i2c_clients(struct device *dev, void *data)
-{
-	struct i2c_client *client = i2c_verify_client(dev);
-	struct sc6607_ufcs *chip = data;
-	if (client) {
-		chg_info("addr=0x%x name:%s\n", client->addr, client->name);
-		if (strncmp(client->name, SC6607_BUCK_NAME, strlen(SC6607_BUCK_NAME)) == 0) {
-			chip->sc6607_buck = i2c_get_clientdata(client);
-			chg_info("found\n");
-		}
-	}
-	return 0;
-}
-
-static void sc6607_get_buck_info_work(struct work_struct *work)
+static void sc6607_get_voocphy_client_work(struct work_struct *work)
 {
 	struct delayed_work *dwork = to_delayed_work(work);
-	struct sc6607_ufcs *chip = container_of(dwork, struct sc6607_ufcs, get_buck_info_work);
-	struct i2c_adapter *adap;
+	struct sc6607_ufcs *chip = container_of(dwork, struct sc6607_ufcs, get_voocphy_client_work);
 
-	adap = chip->client->adapter;
-	device_for_each_child(&adap->dev, chip, find_buck_i2c_clients);
-	chip->found_buck_client_count++;
-	if (!chip->sc6607_buck && chip->found_buck_client_count < FOUND_BUCK_ADDR_MAX_COUNT)
-		schedule_delayed_work(&chip->get_buck_info_work, msecs_to_jiffies(FOUND_BUCK_ADDR_MAX_DELAY));
+	oplus_voocphy_get_chip(&chip->voocphy);
+	chip->found_voocphy_client_count++;
+
+	if (!chip->voocphy && chip->found_voocphy_client_count < FOUND_VOOCPHY_CLIENT_MAX_COUNT)
+		schedule_delayed_work(&chip->get_voocphy_client_work, msecs_to_jiffies(FOUND_VOOCPHY_CLIENT_MAX_DELAY));
+}
+
+static void sc6607_cp_init_work_queues(struct sc6607_ufcs *chip)
+{
+	INIT_WORK(&chip->ufcs_regdump_work, sc6607_ufcs_regdump_work);
+	INIT_DELAYED_WORK(&chip->get_voocphy_client_work, sc6607_get_voocphy_client_work);
+	oplus_mms_wait_topic("error", sc6607_subscribe_error_topic, chip);
+	schedule_delayed_work(&chip->get_voocphy_client_work, msecs_to_jiffies(FOUND_VOOCPHY_CLIENT_MAX_DELAY));
 }
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0))
@@ -743,16 +800,13 @@ static int sc6607_ufcs_probe(struct i2c_client *client, const struct i2c_device_
 		goto regmap_init_err;
 	}
 
-	INIT_WORK(&chip->ufcs_regdump_work, sc6607_ufcs_regdump_work);
-	INIT_DELAYED_WORK(&chip->get_buck_info_work, sc6607_get_buck_info_work);
 	chip->ufcs = ufcs_device_register(chip->dev, &ufcs_ops, chip, &sc6607_ufcs_config);
 	if (IS_ERR_OR_NULL(chip->ufcs)) {
 		chg_err("ufcs device register error\n");
 		rc = -ENODEV;
 		goto regmap_init_err;
 	}
-	schedule_delayed_work(&chip->get_buck_info_work, msecs_to_jiffies(FOUND_BUCK_ADDR_MAX_DELAY));
-	oplus_mms_wait_topic("error", sc6607_subscribe_error_topic, chip);
+	sc6607_cp_init_work_queues(chip);
 	chg_info("end!\n");
 	return 0;
 

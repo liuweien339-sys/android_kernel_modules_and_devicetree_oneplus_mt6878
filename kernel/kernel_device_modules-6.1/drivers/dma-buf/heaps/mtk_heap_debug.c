@@ -94,6 +94,8 @@ struct dmaheap_buf_copy {
 
 	/* private part for system heap */
 	struct mtk_deferred_freelist_item deferred_free;
+	unsigned int orders_count[NUM_ORDERS];
+	unsigned int frag_ratio;
 };
 
 enum stats_type {
@@ -2084,7 +2086,7 @@ static const struct proc_ops heap_stat_pid_proc_fops = {
 	.proc_release = single_release,
 };
 
-#if IS_ENABLED(CONFIG_MTK_IOMMU_DEBUG)
+#if IS_ENABLED(1)
 static const struct proc_ops heap_monitor_proc_fops = {
 	.proc_open = heap_monitor_proc_open,
 	.proc_read = seq_read,
@@ -2189,7 +2191,7 @@ static int dma_buf_init_procfs(void)
 	}
 	pr_info("create debug file for stats\n");
 
-#if IS_ENABLED(CONFIG_MTK_IOMMU_DEBUG)
+#if IS_ENABLED(1)
 	dma_heaps_monitor = proc_create_data("monitor",
 					    S_IFREG | 0664,
 					    dma_heap_proc_root,
@@ -2335,7 +2337,7 @@ static void __exit mtk_dma_heap_debug_exit(void)
 #endif
 	dmabuf_rbtree_dump_by_domain = NULL;
 
-#if IS_ENABLED(CONFIG_MTK_IOMMU_DEBUG)
+#if IS_ENABLED(1)
 	heap_monitor_exit();
 #endif
 

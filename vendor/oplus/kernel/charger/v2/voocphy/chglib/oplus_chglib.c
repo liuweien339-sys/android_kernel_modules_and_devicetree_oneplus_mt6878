@@ -18,6 +18,7 @@
 #include "oplus_chglib.h"
 #include <oplus_parallel.h>
 #include <oplus_batt_bal.h>
+#include <oplus_mms_gauge.h>
 
 #include "../../monitor/oplus_chg_track.h"
 
@@ -91,6 +92,33 @@ int oplus_chglib_suspend_charger(bool suspend)
 		chg_info("%s charger\n", suspend ? "suspend" : "unsuspend");
 
         return rc;
+}
+
+int oplus_chglib_set_fcs_icl(int icl_ma)
+{
+	struct votable *icl_votable;
+	int rc = 0;
+
+	if (!oplus_chg_get_fcs_support_flags())
+		return rc;
+
+	icl_votable = find_votable("WIRED_ICL");
+	if (!icl_votable) {
+		chg_err("WIRED_ICL votable not found\n");
+		return -EINVAL;
+	}
+
+	if (icl_ma > 0)
+		rc = vote(icl_votable, FCS_ICL_VOTER, true, icl_ma, false);
+	else
+		rc = vote(icl_votable, FCS_ICL_VOTER, false, 0, false);
+
+	if (rc < 0)
+		chg_err("set icl error: icl_ma = %d, rc = %d\n", icl_ma, rc);
+	else
+		chg_info("real icl = %d\n", icl_ma);
+
+	return rc;
 }
 
 int oplus_chglib_vooc_fastchg_disable(const char *client_str, bool disable)
@@ -262,6 +290,15 @@ int oplus_chglib_gauge_main_current(struct device *dev)
 {
 	struct vphy_chip *chip = oplus_chglib_get_vphy_chip(dev);
 	union mms_msg_data data = {0};
+	int main_ma = 0, sub_ma = 0;
+
+	if (is_gauge_topic_available(chip) &&
+	    oplus_gauge_connect_is_parallel_total_branch(chip->gauge_topic) &&
+	    !oplus_gauge_parallel_total_branch_get_ibat(chip->gauge_topic, &main_ma,
+							&sub_ma, NULL, false)) {
+		chg_debug("parallel_total_branch main current = %d\n", main_ma);
+		return main_ma;
+	}
 
 	if (is_main_gauge_topic_available(chip))
 		oplus_mms_get_item_data(chip->main_gauge_topic,
@@ -278,17 +315,28 @@ int oplus_chglib_gauge_sub_current(struct device *dev)
 {
 	struct vphy_chip *chip = oplus_chglib_get_vphy_chip(dev);
 	union mms_msg_data data = {0};
+	int main_ma = 0, sub_ma = 0;
+
+	if (!chip)
+		return 0;
+
+	if (is_gauge_topic_available(chip) &&
+	    oplus_gauge_connect_is_parallel_total_branch(chip->gauge_topic) &&
+	    !oplus_gauge_parallel_total_branch_get_ibat(chip->gauge_topic, &main_ma,
+							&sub_ma, NULL, false)) {
+		chg_debug("parallel_total_branch sub current = %d\n", sub_ma);
+		return sub_ma;
+	}
 
 	if (is_sub_gauge_topic_available(chip))
 		oplus_mms_get_item_data(chip->sub_gauge_topic,
 					GAUGE_ITEM_CURR, &data, false);
 	else
-		chg_err("gauge_topic is NULL\n");
+		chg_err("gauge topic is NULL\n");
 
 	chg_debug("current = %d\n", data.intval);
 
 	return data.intval;
-
 }
 
 int oplus_chglib_get_shell_temp(struct device *dev)
@@ -922,9 +970,12 @@ static void oplus_chglib_set_spec_current_work(struct work_struct *work)
 			chip->vinf->vphy_set_bal_curr_limit(
 				chip->dev, chip->batt_bal_curr_limit);
 	} else {
-		if (chip->vinf->vphy_set_switch_curr_limit)
+		if (chip->vinf->vphy_set_switch_curr_limit) {
+			chg_info("voocphy parallel curr_limit %d mA\n",
+				 chip->switching_curr_limit);
 			chip->vinf->vphy_set_switch_curr_limit(
 				chip->dev, chip->switching_curr_limit);
+		}
 	}
 }
 
@@ -1052,8 +1103,8 @@ static void oplus_chglib_subscribe_parallel_topic(struct oplus_mms *topic,
 		oplus_mms_subscribe(chip->parallel_topic, chip,
 				    oplus_chglib_parallel_subs_callback,
 				    "voocphy_chglib");
-	if (IS_ERR_OR_NULL(chip->vooc_subs)) {
-		chg_err("subscribe switch topic error, rc=%ld\n",
+	if (IS_ERR_OR_NULL(chip->parallel_subs)) {
+		chg_err("subscribe parallel topic error, rc=%ld\n",
 			PTR_ERR(chip->parallel_subs));
 	}
 	oplus_mms_get_item_data(chip->parallel_topic, SWITCH_ITEM_CURR_LIMIT, &data,

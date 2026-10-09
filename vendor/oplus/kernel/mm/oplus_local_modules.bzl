@@ -217,6 +217,17 @@ def define_oplus_local_modules():
     )
 
     define_oplus_ddk_module(
+        name = "oplus_bsp_file_read_record",
+        srcs = native.glob([
+            "**/*.h",
+            "file_read_record/file_read_record.c",
+        ]),
+        includes = ["."],
+        # local_defines = ["CONFIG_OPLUS_MM_FRR_DEBUG"],
+    )
+
+
+    define_oplus_ddk_module(
         name = "oplus_bsp_zstdn",
         srcs = native.glob([
             "**/*.h",
@@ -323,5 +334,6 @@ def define_oplus_local_modules():
             # TODO: qcom convert to GKI implementation
             "oplus_bsp_uxmem_opt",
             "oplus_bsp_dynamic_readahead",
+            "oplus_bsp_file_read_record",
         ],
     )

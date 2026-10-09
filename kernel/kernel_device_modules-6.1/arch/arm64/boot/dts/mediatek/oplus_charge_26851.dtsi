@@ -95,6 +95,7 @@
 	chg-tmr = <15>;
 	ircmp-r = <0>;
 	ircmp-v = <0>;
+	support_icl_optimization;
 };
 
 &soc {
@@ -461,6 +462,7 @@
 					OPLUS_IC_FUNC_CP_SET_ADC_ENABLE
 					OPLUS_IC_FUNC_CP_WATCHDOG_ENABLE
 					OPLUS_IC_FUNC_CP_SET_UCP_DISABLE
+					OPLUS_IC_FUNC_CP_SET_SSTIMEOUT_UCP_ENABLE
 				>;
 				virqs = <
 					OPLUS_IC_VIRQ_ERR
@@ -609,6 +611,12 @@
 	charging-host-charger-current = <1500000>;
 	ta-ac-charger-current = <1500000>;
 	pd-charger-current = <500000>;
+	support_icl_optimization;
+	support_chg_time_cnt;
+	support_chg_time_r;
+	support_chg_track_r;
+	chg_time_uvlo = <2600>;
+	chg_time_vmax = <4400>;
 };
 
 &soc {
@@ -672,6 +680,9 @@
 		oplus,voocphy_ic = <&oplus_virtual_vphy>;
 		oplus,topic-update-interval = <10000>;
 		oplus,support_subboard_ntc;
+		oplus,fcl_support;
+		oplus,fcl_index = <1>;
+		oplus,vb_offset = <0>;
 
 		oplus_virtual_gauge: oplus,virtual_gauge {
 			compatible = "oplus,virtual_gauge";

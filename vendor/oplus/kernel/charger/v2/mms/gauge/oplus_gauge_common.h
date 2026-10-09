@@ -5,6 +5,8 @@
 #include "oplus_sili.h"
 #include <oplus_sec.h>
 
+#define WORKAROUND_MASK_VTERM_INVALID_USE_MAX	(1U << 0)
+
 #define GAUGE_IC_NUM_MAX 2
 #define CALIB_TIME_STR_LEN 32
 
@@ -105,6 +107,7 @@ struct oplus_mms_gauge {
 	struct work_struct gauge_update_work;
 	struct work_struct gauge_set_curve_work;
 	struct work_struct set_gauge_batt_full_work;
+	struct work_struct branch_hw_sleep_work;
 	struct work_struct update_super_endurance_mode_status_work;
 	struct work_struct update_sili_spare_power_enable_work;
 	struct work_struct update_sili_ic_alg_cfg_work;
@@ -137,6 +140,7 @@ struct oplus_mms_gauge {
 	struct oplus_chg_strategy **ddrc_strategy;
 	struct ddrc_temp_curves ddrc_curve;
 	struct ddrc_temp_curves ddrc_curve_sub;
+	u32 workaround_mask;
 	int ddrc_num;
 
 	struct oplus_sec *sec_chip;
@@ -151,15 +155,19 @@ struct oplus_mms_gauge {
 
 	bool check_imp_model_done;
 	struct votable *wired_charging_disable_votable;
+	struct votable *wls_charging_disable_votable;
 
 	bool factory_test_mode;
 	bool wired_online;
 	bool wls_online;
+	bool branch_hw_sleep;
+	bool branch_hw_sleep_valid;
 	bool hmac;
 	bool sn_match;
 	bool parallel_hamc;
 	bool support_subboard_ntc;
 	bool check_subboard_ntc_err;
+	struct mutex branch_hw_sleep_lock;
 	bool batt_full;
 	int batt_temp_region;
 	int child_num;
@@ -199,5 +207,24 @@ struct oplus_mms_gauge {
 	struct thermal_zone_device *main_batt_temp_tzd;
 #endif
 };
+
+#ifndef OPLUS_CHG_IC_CONNECT_PARALLEL_TOTAL_BRANCH
+#define OPLUS_CHG_IC_CONNECT_PARALLEL_TOTAL_BRANCH	2
+#endif
+
+#ifndef GAUGE_PARALLEL_IC_NUM_MIN
+#define GAUGE_PARALLEL_IC_NUM_MIN	2
+#endif
+
+/**
+ * oplus_gauge_parallel_total_branch_mode - single gauge path, dual current IC funcs.
+ * I_total from GET_BATT_CURR, I_branch from GET_SUB_BATT_CURR on chip->gauge_ic.
+ */
+static inline bool oplus_gauge_parallel_total_branch_mode(const struct oplus_mms_gauge *chip)
+{
+	if (!chip)
+		return false;
+	return chip->connect_type == OPLUS_CHG_IC_CONNECT_PARALLEL_TOTAL_BRANCH;
+}
 
 #endif /* __OPLUS_GAUGE_COMMON_H__ */

@@ -95,9 +95,10 @@
 #define VBAT_COLD_WARM_COMP 		10
 #define DEC_VOL_CC_FULL_THR_COUNT	6
 #define FLASH_MODE_DELAY		10000
+#define FLASH_MODE_HW_SETTLE		400
 #define FLASH_MODE_SAFETY_VOLTAGE	5400
-#define FLASH_MODE_SAFETY_VOLTAGE_DETECT_COUNT		25
-#define FLASH_MODE_SAFETY_VOLTAGE_QUERY_INTERVAL	40
+#define FLASH_MODE_SAFETY_VOLTAGE_DETECT_COUNT		50
+#define FLASH_MODE_SAFETY_VOLTAGE_QUERY_INTERVAL	15
 #define SOC_DOWN_DELAY_FOR_REVERSE_CHARGING		30
 
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 17, 0))
@@ -117,6 +118,20 @@ MODULE_PARM_DESC(oplus_dbg_timeout, "oplus debug chg timeout");
 static int oplus_gauge_r_data = 0;
 module_param(oplus_gauge_r_data, int, 0644);
 MODULE_PARM_DESC(oplus_gauge_r_data, "oplus gauge r data flag");
+
+/*
+ * Debug override for hmac_func_level. Root-only via 0644 on the
+ * /sys/module/.../parameters/ node, so non-root retail users cannot trigger.
+ *   <0 : no override, use DTS oplus,hmac_func_level
+ *   0  : FULL_FEATURE
+ *   1  : NO_POPUP
+ *   2  : TRACK_ONLY
+ *   3  : DISABLE  (values >3 are clamped to DISABLE)
+ */
+static int oplus_dbg_hmac_func_level = -1;
+module_param(oplus_dbg_hmac_func_level, int, 0644);
+MODULE_PARM_DESC(oplus_dbg_hmac_func_level,
+		 "oplus debug override of hmac_func_level, <0 disables override");
 
 #define DEC_CV_DOWN_TAG_LEN 14
 struct dec_cv_down_load {
@@ -281,6 +296,7 @@ struct oplus_comm_config {
 	uint32_t hidden_soc_percent;
 	bool dual_panel_support;
 	bool not_pop_up;
+	u32 hmac_func_level;
 	bool support_gauge_r_track;
 	bool support_hw_iterm_check;
 	bool support_boost_ic;
@@ -309,6 +325,10 @@ struct ui_soc_decimal {
 #define UV_ADJUSTED_VOLT_THR	50
 #define UV_ADJUSTED_CHECK_TIME	60
 #define UV_ADJUSTED_CHECK_SOC	20
+#define OPLUS_HMAC_LEVEL_FULL_FEATURE		0
+#define OPLUS_HMAC_LEVEL_NO_POPUP		1
+#define OPLUS_HMAC_LEVEL_TRACK_ONLY		2
+#define OPLUS_HMAC_LEVEL_DISABLE		3
 #define SMOOTH_SOC_MAX_FIFO_LEN 	4
 #define SMOOTH_SOC_MIN_FIFO_LEN 	1
 #define RESERVE_SOC_MIN 		1
@@ -585,7 +605,9 @@ struct oplus_chg_comm {
 	struct delayed_work gauge_r_info_work;
 	int flash_mode;
 	struct delayed_work flash_mode_boost_work;
+	struct delayed_work flash_mode_enable_chg_work;
 	struct delayed_work offline_clean_work;
+	const int (*ui_soc_smooth_table)[RESERVE_SOC_MAX];
 };
 
 typedef struct {
@@ -714,6 +736,87 @@ bool oplus_comm_get_boot_completed(void)
 	return g_boot_completed;
 }
 
+/*
+ * Effective hmac_func_level used by all runtime checks.
+ * Returns oplus_dbg_hmac_func_level when set (>=0) so engineers can flip
+ * behaviour via /sys/module/.../parameters/oplus_dbg_hmac_func_level
+ * without re-flashing DTS. Values out of range are clamped to DISABLE.
+ */
+static u32 oplus_comm_get_hmac_level(struct oplus_chg_comm *chip)
+{
+	if (oplus_dbg_hmac_func_level >= 0) {
+		if (oplus_dbg_hmac_func_level > OPLUS_HMAC_LEVEL_DISABLE)
+			return OPLUS_HMAC_LEVEL_DISABLE;
+		return (u32)oplus_dbg_hmac_func_level;
+	}
+	return chip->config.hmac_func_level;
+}
+
+static bool oplus_comm_hmac_force_true(struct oplus_chg_comm *chip)
+{
+	return oplus_comm_get_hmac_level(chip) >= OPLUS_HMAC_LEVEL_DISABLE;
+}
+
+static bool oplus_comm_hmac_effective(struct oplus_chg_comm *chip)
+{
+	if (oplus_comm_hmac_force_true(chip))
+		return true;
+
+	return chip->hmac;
+}
+
+static bool oplus_comm_hmac_report_suppressed(struct oplus_chg_comm *chip)
+{
+	if (oplus_comm_get_hmac_level(chip) >= OPLUS_HMAC_LEVEL_NO_POPUP)
+		return true;
+
+	return chip->config.not_pop_up;
+}
+
+/*
+ * Pure battery state: non-standard when authenticate fails or HMAC is not
+ * effective. Does not consult hmac_func_level; use at call sites in place of
+ * the legacy (!authenticate || !hmac) check to preserve branch priority.
+ */
+static bool oplus_comm_is_non_standard(struct oplus_chg_comm *chip)
+{
+	return !chip->authenticate || !oplus_comm_hmac_effective(chip);
+}
+
+/*
+ * Whether to apply non-standard voltage limits at CV/vbatdet sites.
+ * Authentication failure always triggers the limit and is NOT affected by
+ * hmac_func_level. The level only controls how HMAC failure is handled.
+ */
+static bool oplus_comm_need_non_standard_limit(struct oplus_chg_comm *chip)
+{
+	if (!chip->authenticate)
+		return true;
+	if (oplus_comm_get_hmac_level(chip) >= OPLUS_HMAC_LEVEL_TRACK_ONLY)
+		return false;
+
+	return !oplus_comm_hmac_effective(chip);
+}
+
+/*
+ * Whether to set the HMAC-related notify bit (NOTIFY_BAT_FULL_THIRD_BATTERY).
+ * Authentication failure (NOTIFY_BAT_NOT_CONNECT) is reported unconditionally
+ * by the caller and must not go through this helper.
+ */
+static bool oplus_comm_need_hmac_notify(struct oplus_chg_comm *chip)
+{
+	if (oplus_comm_hmac_report_suppressed(chip))
+		return false;
+
+	return !oplus_comm_hmac_effective(chip);
+}
+
+static void oplus_comm_apply_hmac_level(struct oplus_chg_comm *chip)
+{
+	if (oplus_comm_hmac_force_true(chip))
+		chip->hmac = true;
+}
+
 bool oplus_comm_get_hmac_not_pop_up(struct oplus_mms *topic)
 {
 	struct oplus_chg_comm *chip;
@@ -723,7 +826,44 @@ bool oplus_comm_get_hmac_not_pop_up(struct oplus_mms *topic)
 		return 0;
 	}
 	chip = oplus_mms_get_drvdata(topic);
-	return chip->config.not_pop_up;
+	return oplus_comm_hmac_report_suppressed(chip);
+}
+
+bool oplus_comm_get_hmac_limit_enable(struct oplus_mms *topic)
+{
+	struct oplus_chg_comm *chip;
+
+	if (topic == NULL) {
+		chg_err("topic is NULL\n");
+		return true;
+	}
+	chip = oplus_mms_get_drvdata(topic);
+
+	return oplus_comm_get_hmac_level(chip) < OPLUS_HMAC_LEVEL_TRACK_ONLY;
+}
+
+/*
+ * NON_STANDARD_VOTER for wired/vooc/ufcs/pps: same meaning as
+ * oplus_comm_need_non_standard_limit(), but caller passes its own
+ * authenticate/hmac (e.g. batt_auth/batt_hmac) and level is read from comm
+ * via topic.
+ */
+bool oplus_comm_is_non_standard_hmac_status(struct oplus_mms *topic,
+					    bool authenticate, bool hmac)
+{
+	struct oplus_chg_comm *chip;
+
+	if (!authenticate)
+		return true;
+	if (topic == NULL) {
+		chg_err("topic is NULL\n");
+		return !hmac;
+	}
+	chip = oplus_mms_get_drvdata(topic);
+	if (oplus_comm_get_hmac_level(chip) >= OPLUS_HMAC_LEVEL_TRACK_ONLY)
+		return false;
+
+	return !hmac;
 }
 
 const char *oplus_comm_get_temp_region_str(enum oplus_temp_region temp_region)
@@ -858,6 +998,42 @@ static bool is_sub_gauge_topic_available(struct oplus_chg_comm *chip)
 		chip->sub_gauge_topic = oplus_mms_get_by_name("gauge:1");
 
 	return !!chip->sub_gauge_topic;
+}
+
+/* Classic dual-gauge parallel (not parallel_total_branch pack FG). */
+static bool oplus_comm_is_classic_dual_gauge_parallel(struct oplus_chg_comm *chip)
+{
+	return is_support_parallel_battery(chip->gauge_topic) &&
+	       !oplus_gauge_connect_is_parallel_total_branch(chip->gauge_topic);
+}
+
+
+/*
+ * parallel_total_branch: no gauge:0/1 child topics; pack gauge for V/T/SOC,
+ * split current via GET_BATT_CURR / GET_SUB_BATT_CURR (same as batt_parallel).
+ */
+static void oplus_comm_update_parallel_total_branch_gauge(struct oplus_chg_comm *chip,
+							  bool realtime)
+{
+	int main_ma, sub_ma;
+
+	if (!chip->gauge_topic ||
+	    !oplus_gauge_connect_is_parallel_total_branch(chip->gauge_topic))
+		return;
+
+	if (oplus_gauge_parallel_total_branch_get_ibat(chip->gauge_topic,
+						       &main_ma, &sub_ma,
+						       NULL, realtime))
+		return;
+
+	chip->main_vbat_mv = chip->vbat_mv;
+	chip->sub_vbat_mv = chip->vbat_mv;
+	chip->main_batt_temp = chip->batt_temp;
+	chip->sub_batt_temp = chip->batt_temp;
+	chip->main_soc = chip->soc;
+	chip->sub_soc = chip->soc;
+	chip->main_ibat_ma = main_ma;
+	chip->sub_ibat_ma = sub_ma;
 }
 
 __maybe_unused static bool
@@ -1493,7 +1669,7 @@ static void oplus_comm_check_sw_full(struct oplus_chg_comm *chip)
 		return;
 
 	sw_fv_mv = spec->sw_fv_mv[chip->temp_region] - spec->dec_cv.dec_vol;
-	if (!chip->authenticate || !chip->hmac)
+	if (oplus_comm_need_non_standard_limit(chip))
 		sw_fv_mv = spec->non_standard_sw_fv_mv;
 	oplus_comm_set_cv_cutoff_volt_curr(chip, sw_fv_mv,
 		spec->iterm_ma, spec->sub_iterm_ma);
@@ -1502,7 +1678,11 @@ static void oplus_comm_check_sw_full(struct oplus_chg_comm *chip)
 	if (chip->vbat_mv <= sw_fv_mv)
 		goto clean;
 
-	if (is_support_parallel_battery(chip->gauge_topic))
+	/*
+	 * Classic dual-gauge parallel: use main branch (legacy).
+	 * parallel_total_branch / single cell: pack ibat already from gauge topic.
+	 */
+	if (oplus_comm_is_classic_dual_gauge_parallel(chip))
 		ibat_ma = chip->main_ibat_ma;
 	else
 		ibat_ma = chip->ibat_ma;
@@ -1617,7 +1797,7 @@ static void oplus_comm_check_hw_full(struct oplus_chg_comm *chip)
 		return;
 
 	hw_fv_mv = spec->fv_mv[chip->temp_region] - spec->dec_cv.dec_vol + spec->hw_fv_inc_mv[chip->temp_region];
-	if (!chip->authenticate || !chip->hmac)
+	if (oplus_comm_need_non_standard_limit(chip))
 		hw_fv_mv = spec->non_standard_fv_mv +
 			   spec->non_standard_hw_fv_inc_mv;
 	if (hw_fv_mv <= 0)
@@ -1696,7 +1876,7 @@ static void oplus_comm_check_sw_sub_batt_full(struct oplus_chg_comm *chip)
 		return;
 
 	sw_fv_mv = spec->sw_fv_mv[chip->temp_region] - spec->dec_cv.dec_vol;
-	if (!chip->authenticate || !chip->hmac)
+	if (oplus_comm_need_non_standard_limit(chip))
 		sw_fv_mv = spec->non_standard_sw_fv_mv;
 	if (sw_fv_mv <= 0)
 		goto clean;
@@ -1831,7 +2011,7 @@ static void oplus_comm_check_hw_sub_batt_full(struct oplus_chg_comm *chip)
 
 	hw_fv_mv = spec->fv_mv[chip->temp_region] - spec->dec_cv.dec_vol +
 		   spec->hw_fv_inc_mv[chip->temp_region];
-	if (!chip->authenticate || !chip->hmac)
+	if (oplus_comm_need_non_standard_limit(chip))
 		hw_fv_mv = spec->non_standard_fv_mv +
 			   spec->non_standard_hw_fv_inc_mv;
 	if (hw_fv_mv <= 0)
@@ -1919,7 +2099,7 @@ static void oplus_comm_check_fv_over(struct oplus_chg_comm *chip)
 		return;
 
 	sw_over_fv_mv = spec->sw_over_fv_mv[chip->temp_region] - spec->dec_cv.dec_vol;
-	if (!chip->authenticate || !chip->hmac)
+	if (oplus_comm_need_non_standard_limit(chip))
 		sw_over_fv_mv = spec->non_standard_sw_over_fv_mv;
 	if (sw_over_fv_mv <= 0)
 		goto clean;
@@ -2631,7 +2811,7 @@ static void oplus_comm_check_rechg(struct oplus_chg_comm *chip)
 			spec->dec_cv.dec_vol;
 	else
 		return;
-	if (!chip->authenticate || !chip->hmac)
+	if (oplus_comm_need_non_standard_limit(chip))
 		vbatdet_mv = spec->non_standard_vbatdet_mv;
 
 	if (!chip->rechg_soc_en) {
@@ -3358,7 +3538,7 @@ reserve_soc_error:
 	oplus_comm_set_smooth_soc(chip, chip->soc);
 }
 
-static const int soc_jump_table[RESERVE_SOC_MAX + 1][RESERVE_SOC_MAX] = {
+static const int ui_soc_smooth_table[RESERVE_SOC_MAX + 1][RESERVE_SOC_MAX] = {
 	{ -1, -1, -1, -1, -1 }, /* reserve 0 */
 	{ 55, -1, -1, -1, -1 }, /* reserve 1 */
 	{ 36, 71, -1, -1, -1 }, /* reserve 2 */
@@ -3402,12 +3582,12 @@ static void oplus_comm_smooth_to_soc(struct oplus_chg_comm *chip, bool force)
 	}
 
 	for (i = reserve_soc - 1; i >= 0; i--) {
-		if (soc_jump_table[reserve_soc][i] < 0) {
-			chg_err("soc_jump_table invalid, please check it.\n");
+		if (chip->ui_soc_smooth_table[reserve_soc][i] < 0) {
+			chg_err("ui_soc_smooth_table invalid, please check it.\n");
 			goto reserve_soc_error;
 		}
 
-		if (soc >= soc_jump_table[reserve_soc][i]) {
+		if (soc >= chip->ui_soc_smooth_table[reserve_soc][i]) {
 			temp_soc = soc + i + 1;
 			break;
 		}
@@ -3422,9 +3602,9 @@ static void oplus_comm_smooth_to_soc(struct oplus_chg_comm *chip, bool force)
 			chip->rsd.smooth_soc_avg_cnt = SMOOTH_SOC_MIN_FIFO_LEN;
 
 		for (i = 0; i < reserve_soc; i++) {
-			if (soc >= (soc_jump_table[reserve_soc][i] - SOC_JUMP_RANGE_VAL) &&
-			    soc <= (soc_jump_table[reserve_soc][i] + SOC_JUMP_RANGE_VAL)) {
-				chg_debug("soc:%d index:%d soc_jump:%d\n", soc, i, soc_jump_table[reserve_soc][i]);
+			if (soc >= (chip->ui_soc_smooth_table[reserve_soc][i] - SOC_JUMP_RANGE_VAL) &&
+			    soc <= (chip->ui_soc_smooth_table[reserve_soc][i] + SOC_JUMP_RANGE_VAL)) {
+				chg_debug("soc:%d index:%d soc_jump:%d\n", soc, i, chip->ui_soc_smooth_table[reserve_soc][i]);
 				chip->rsd.is_soc_jump_range = true;
 				chip->rsd.smooth_soc_avg_cnt = SMOOTH_SOC_MAX_FIFO_LEN;
 				break;
@@ -3868,14 +4048,48 @@ static void oplus_comm_adjust_vbat_uv_by_current(struct oplus_chg_comm *chip,
 		base_vbat_uv_thr_mv, vbat_uv_thr_mv_adjusted);
 }
 
+/*
+ * Get pack passed_q. Classic dual-gauge: sum main/sub; parallel_total_branch:
+ * main/pack only. Returns <0 only when main read fails.
+ */
+static int oplus_comm_calc_passed_q_total(struct oplus_chg_comm *chip,
+					 int *passed_q_total)
+{
+	int rc;
+	int passed_q_main = 0;
+	int passed_q_sub = 0;
+
+	rc = oplus_gauge_get_car_c(chip->gauge_topic, 0, &passed_q_main);
+	if (rc < 0)
+		rc = oplus_gauge_get_dod0_passed_q(chip->gauge_topic, 0, &passed_q_main);
+	if (rc < 0)
+		return rc;
+
+	*passed_q_total = passed_q_main;
+
+	if (!oplus_comm_is_classic_dual_gauge_parallel(chip))
+		return 0;
+
+	rc = oplus_gauge_get_car_c(chip->gauge_topic, 1, &passed_q_sub);
+	if (rc < 0)
+		rc = oplus_gauge_get_dod0_passed_q(chip->gauge_topic, 1, &passed_q_sub);
+	if (rc < 0) {
+		chg_err("get dod0_passed_q for sub battery error, rc=%d\n", rc);
+		return 0;
+	}
+
+	*passed_q_total += passed_q_sub;
+	chg_info("parallel battery: passed_q_main=%d, passed_q_sub=%d, total=%d\n",
+		 passed_q_main, passed_q_sub, *passed_q_total);
+	return 0;
+}
+
 static void oplus_comm_passed_q_save_work(struct work_struct *work)
 {
 	struct delayed_work *dwork = to_delayed_work(work);
 	struct oplus_chg_comm *chip = container_of(dwork,
 		struct oplus_chg_comm, passed_q_save_work);
 	int rc;
-	int passed_q_main = 0;
-	int passed_q_sub = 0;
 	int passed_q_total = 0;
 	union mms_msg_data data = { 0 };
 
@@ -3887,32 +4101,13 @@ static void oplus_comm_passed_q_save_work(struct work_struct *work)
 
 	/* Save current passed_q */
 	chip->passed_q_last = chip->passed_q;
+	rc = oplus_comm_calc_passed_q_total(chip, &passed_q_total);
 
-	/* Get passed_q for main battery (index 0) */
-	rc = oplus_gauge_get_car_c(chip->gauge_topic, 0, &passed_q_main);
-	if (rc < 0)
-		rc = oplus_gauge_get_dod0_passed_q(chip->gauge_topic, 0, &passed_q_main);
 	if (rc < 0) {
 		chg_err("get dod0_passed_q for main battery error, rc=%d\n", rc);
 		schedule_delayed_work(&chip->passed_q_save_work,
 				     msecs_to_jiffies(UV_ADJUSTED_CHECK_TIME * 1000));
 		return;
-	}
-
-	passed_q_total = passed_q_main;
-
-	/* If support parallel battery, also get passed_q for sub battery (index 1) */
-	if (is_support_parallel_battery(chip->gauge_topic)) {
-		rc = oplus_gauge_get_car_c(chip->gauge_topic, 1, &passed_q_sub);
-		if (rc < 0)
-			rc = oplus_gauge_get_dod0_passed_q(chip->gauge_topic, 1, &passed_q_sub);
-		if (rc < 0) {
-			chg_err("get dod0_passed_q for sub battery error, rc=%d\n", rc);
-		} else {
-			passed_q_total += passed_q_sub;
-			chg_info("parallel battery: passed_q_main=%d, passed_q_sub=%d, total=%d\n",
-				 passed_q_main, passed_q_sub, passed_q_total);
-		}
 	}
 
 	chip->passed_q = passed_q_total;
@@ -3921,11 +4116,9 @@ static void oplus_comm_passed_q_save_work(struct work_struct *work)
 
 	/* Update vbat_uv_thr_mv based on current if needed */
 	rc = oplus_mms_get_item_data(chip->gauge_topic, GAUGE_ITEM_VBAT_UV,
-					     &data, false);
-	if (rc >= 0 && data.intval > GAUGE_VBAT_UV_DELATA) {
-			oplus_comm_adjust_vbat_uv_by_current(chip, data.intval);
-	}
-
+				     &data, false);
+	if (rc >= 0 && data.intval > GAUGE_VBAT_UV_DELATA)
+		oplus_comm_adjust_vbat_uv_by_current(chip, data.intval);
 	chg_info("base_vbat_uv_thr_mv:%d\n", data.intval);
 
 	/* Schedule next save after 1 minute */
@@ -5108,16 +5301,6 @@ int oplus_comm_switch_ffc(struct oplus_mms *topic)
 	oplus_comm_ffc_temp_thr_init(chip, ffc_temp_region);
 
 	oplus_comm_set_ffc_step(chip, 0);
-	if (ffc_temp_region < FFC_TEMP_REGION_PRE_NORMAL || ffc_temp_region > FFC_TEMP_REGION_NORMAL) {
-		chg_err("FFC charging is not possible in this temp region, temp_region=%s\n",
-			oplus_comm_get_ffc_temp_region_str(ffc_temp_region));
-		if (is_wired_charging_disable_votable_available(chip)) {
-			vote(chip->wired_charging_disable_votable,
-			     FASTCHG_VOTER, false, 0, false);
-		}
-		rc = -EINVAL;
-		goto err;
-	}
 	if (!chip->wired_online && !chip->wls_online) {
 		chg_err("wired and wireless charge is offline\n");
 		if (is_wired_charging_disable_votable_available(chip)) {
@@ -5788,11 +5971,17 @@ static void oplus_comm_battery_notify_vbat_check(struct oplus_chg_comm *chip,
 				   (chip->ui_soc != 100)) {
 				*notify_code |=
 					BIT(NOTIFY_BAT_FULL_PRE_LOW_TEMP);
-			} else if (!chip->authenticate) {
-				*notify_code |= BIT(NOTIFY_BAT_NOT_CONNECT);
-			} else if (!chip->hmac) {
-				*notify_code |=
-					BIT(NOTIFY_BAT_FULL_THIRD_BATTERY);
+			} else if (oplus_comm_is_non_standard(chip)) {
+				/*
+				 * Same priority as legacy: non-standard path owns this
+				 * branch and never falls through to NOTIFY_BAT_FULL
+				 * (even ui_soc==100). Authentication failure is reported
+				 * unconditionally; only the HMAC bit is gated by level.
+				 */
+				if (!chip->authenticate)
+					*notify_code |= BIT(NOTIFY_BAT_NOT_CONNECT);
+				else if (oplus_comm_need_hmac_notify(chip))
+					*notify_code |= BIT(NOTIFY_BAT_FULL_THIRD_BATTERY);
 			} else {
 				if (chip->ui_soc == 100) {
 					*notify_code |= 1 << NOTIFY_BAT_FULL;
@@ -5884,9 +6073,13 @@ static void oplus_comm_battery_notify_check(struct oplus_chg_comm *chip)
 
 	if (!IS_ERR_OR_NULL(chip->gauge_topic)) {
 		oplus_comm_battery_notify_tbat_check(chip, &notify_code);
+		/*
+		 * Authentication failure is reported unconditionally; only the
+		 * HMAC bit is gated by hmac_func_level / not_pop_up.
+		 */
 		if (!chip->authenticate)
 			notify_code |= BIT(NOTIFY_BAT_NOT_CONNECT);
-		if (!chip->hmac)
+		if (oplus_comm_need_hmac_notify(chip))
 			notify_code |= BIT(NOTIFY_BAT_FULL_THIRD_BATTERY);
 	}
 
@@ -6248,17 +6441,66 @@ static void oplus_comm_hw_iterm_check(struct oplus_chg_comm *chip)
 	pre_full = chip->chg_full;
 }
 
-static void oplus_comm_gauge_check_work(struct work_struct *work)
+static void oplus_comm_update_main_gauge_fields(struct oplus_chg_comm *chip)
 {
-	struct oplus_chg_comm *chip =
-		container_of(work, struct oplus_chg_comm, gauge_check_work);
 	union mms_msg_data data = { 0 };
-	static unsigned long count_time;
 
-	if (IS_ERR_OR_NULL(chip->gauge_topic)) {
-		chg_err("gauge topic not ready\n");
+	if (!is_main_gauge_topic_available(chip))
+		return;
+
+	oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_VOL_MAX,
+				&data, false);
+	chip->main_vbat_mv = data.intval;
+	chip->vbat_mv = chip->main_vbat_mv;
+	oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_CURR,
+				&data, false);
+	chip->main_ibat_ma = data.intval;
+	oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_TEMP,
+				&data, false);
+	chip->main_batt_temp = data.intval;
+	oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_SOC,
+				&data, false);
+	chip->main_soc = data.intval;
+	chg_info("main_vbat_mv=%d, main_ibat_ma=%d, main_batt_temp=%d, main_soc=%d\n",
+		 chip->main_vbat_mv, chip->main_ibat_ma,
+		 chip->main_batt_temp, chip->main_soc);
+}
+
+static void oplus_comm_update_sub_or_total_branch(struct oplus_chg_comm *chip)
+{
+	union mms_msg_data data = { 0 };
+
+	if (is_sub_gauge_topic_available(chip)) {
+		oplus_mms_get_item_data(chip->sub_gauge_topic, GAUGE_ITEM_VOL_MAX,
+					&data, false);
+		chip->sub_vbat_mv = data.intval;
+		oplus_mms_get_item_data(chip->sub_gauge_topic, GAUGE_ITEM_CURR,
+					&data, false);
+		chip->sub_ibat_ma = data.intval;
+		oplus_mms_get_item_data(chip->sub_gauge_topic, GAUGE_ITEM_TEMP,
+					&data, false);
+		chip->sub_batt_temp = data.intval;
+		oplus_mms_get_item_data(chip->sub_gauge_topic, GAUGE_ITEM_SOC,
+					&data, false);
+		chip->sub_soc = data.intval;
+		chg_info("sub_vbat_mv=%d, sub_ibat_ma=%d, sub_batt_temp=%d, sub_soc=%d\n",
+			 chip->sub_vbat_mv, chip->sub_ibat_ma,
+			 chip->sub_batt_temp, chip->sub_soc);
 		return;
 	}
+
+	if (!oplus_gauge_connect_is_parallel_total_branch(chip->gauge_topic))
+		return;
+
+	oplus_comm_update_parallel_total_branch_gauge(chip, false);
+	chg_info("total_branch main_vbat=%d, main_ibat=%d, sub_ibat=%d\n",
+		 chip->main_vbat_mv, chip->main_ibat_ma,
+		 chip->sub_ibat_ma);
+}
+
+static void oplus_comm_update_gauge_snapshot(struct oplus_chg_comm *chip)
+{
+	union mms_msg_data data = { 0 };
 
 	oplus_mms_get_item_data(chip->gauge_topic, GAUGE_ITEM_VOL_MAX, &data,
 				false);
@@ -6280,85 +6522,72 @@ static void oplus_comm_gauge_check_work(struct work_struct *work)
 	oplus_mms_get_item_data(chip->gauge_topic, GAUGE_ITEM_CC, &data,
 				false);
 	chip->batt_cc = data.intval;
-	if (is_support_parallel_battery(chip->gauge_topic)) {
-		if (is_main_gauge_topic_available(chip)) {
-			oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_VOL_MAX,
-						&data, false);
-			chip->main_vbat_mv = data.intval;
-			chip->vbat_mv = chip->main_vbat_mv;
-			oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_CURR,
-						&data, false);
-			chip->main_ibat_ma = data.intval;
-			oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_TEMP,
-						&data, false);
-			chip->main_batt_temp = data.intval;
-			oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_SOC,
-						&data, false);
-			chip->main_soc = data.intval;
-			chg_info("main_vbat_mv=%d, main_ibat_ma=%d, main_batt_temp=%d, main_soc=%d\n",
-				 chip->main_vbat_mv, chip->main_ibat_ma,
-				 chip->main_batt_temp, chip->main_soc);
-		}
-		if (is_sub_gauge_topic_available(chip)) {
-			oplus_mms_get_item_data(chip->sub_gauge_topic, GAUGE_ITEM_VOL_MAX,
-						&data, false);
-			chip->sub_vbat_mv = data.intval;
-			oplus_mms_get_item_data(chip->sub_gauge_topic, GAUGE_ITEM_CURR,
-						&data, false);
-			chip->sub_ibat_ma = data.intval;
-			oplus_mms_get_item_data(chip->sub_gauge_topic, GAUGE_ITEM_TEMP,
-						&data, false);
-			chip->sub_batt_temp = data.intval;
-			oplus_mms_get_item_data(chip->sub_gauge_topic, GAUGE_ITEM_SOC,
-						&data, false);
-			chip->sub_soc = data.intval;
-			chg_info("sub_vbat_mv=%d, sub_ibat_ma=%d, sub_batt_temp=%d, sub_soc=%d\n",
-				 chip->sub_vbat_mv, chip->sub_ibat_ma,
-				 chip->sub_batt_temp, chip->sub_soc);
-		}
-		chg_info("vbat_mv=%d, ibat_ma=%d, batt_temp=%d, soc=%d\n",
-			 chip->vbat_mv, chip->ibat_ma,
-			 chip->batt_temp, chip->soc);
-	}
 
-	oplus_comm_smooth_soc_update(chip, false, true);
+	if (!is_support_parallel_battery(chip->gauge_topic))
+		return;
 
-	oplus_comm_check_shell_temp(chip, true);
-	oplus_comm_check_temp_region(chip);
-	cancel_delayed_work(&chip->ui_soc_update_work);
-	schedule_delayed_work(&chip->ui_soc_update_work, 0);
-	if (time_after(jiffies, count_time)) {
-		count_time = COUNT_TIMELIMIT * HZ;
-		count_time += jiffies;
-		oplus_comm_check_vbatt_is_good(chip);
+	oplus_comm_update_main_gauge_fields(chip);
+	oplus_comm_update_sub_or_total_branch(chip);
+	chg_info("vbat_mv=%d, ibat_ma=%d, batt_temp=%d, soc=%d\n",
+		 chip->vbat_mv, chip->ibat_ma,
+		 chip->batt_temp, chip->soc);
+}
+
+static void oplus_comm_gauge_stuck_eng_check(struct oplus_chg_comm *chip)
+{
 #ifndef CONFIG_DISABLE_OPLUS_FUNCTION
-		if (chip->config.gauge_stuck_jump_support &&
-		    (get_eng_version() == AGING ||
-		     get_eng_version() == HIGH_TEMP_AGING ||
-		     get_eng_version() == FACTORY)) {
-				 oplus_chg_gauge_stuck(chip);
-				 oplus_comm_battery_notify_soc_check(chip);
-		}
+	int eng_ver;
+
+	if (!chip->config.gauge_stuck_jump_support)
+		return;
+
+	eng_ver = get_eng_version();
+	if (eng_ver != AGING && eng_ver != HIGH_TEMP_AGING && eng_ver != FACTORY)
+		return;
+
+	oplus_chg_gauge_stuck(chip);
+	oplus_comm_battery_notify_soc_check(chip);
 #endif
-		if (chip->wired_online || chip->wls_online) {
-			oplus_comm_check_fcc_gear(chip, false);
-			oplus_comm_check_fv_over(chip);
-			if (is_support_parallel_battery(chip->gauge_topic)) {
-				oplus_comm_check_hw_sub_batt_full(chip);
-				oplus_comm_check_sw_sub_batt_full(chip);
-			}
-			oplus_comm_check_hw_full(chip);
-			oplus_comm_check_sw_full(chip);
-			oplus_comm_check_rechg(chip);
-			oplus_comm_check_ffc(chip);
-			oplus_comm_check_fgreset(chip);
-		}
+}
+
+static void oplus_comm_gauge_online_periodic_checks(struct oplus_chg_comm *chip)
+{
+	if (!chip->wired_online && !chip->wls_online)
+		return;
+
+	oplus_comm_check_fcc_gear(chip, false);
+	oplus_comm_check_fv_over(chip);
+	if (is_support_parallel_battery(chip->gauge_topic)) {
+		oplus_comm_check_hw_sub_batt_full(chip);
+		oplus_comm_check_sw_sub_batt_full(chip);
 	}
+	oplus_comm_check_hw_full(chip);
+	oplus_comm_check_sw_full(chip);
+	oplus_comm_check_rechg(chip);
+	oplus_comm_check_ffc(chip);
+	oplus_comm_check_fgreset(chip);
+}
+
+static void oplus_comm_gauge_periodic_checks(struct oplus_chg_comm *chip,
+					    unsigned long *count_time)
+{
+	if (!time_after(jiffies, *count_time))
+		return;
+
+	*count_time = COUNT_TIMELIMIT * HZ + jiffies;
+	oplus_comm_check_vbatt_is_good(chip);
+	oplus_comm_gauge_stuck_eng_check(chip);
+	oplus_comm_gauge_online_periodic_checks(chip);
+}
+
+static void oplus_comm_gauge_always_checks(struct oplus_chg_comm *chip)
+{
 	oplus_comm_check_battery_status(chip);
 	oplus_comm_check_battery_health(chip);
 	oplus_comm_check_battery_charge_type(chip);
 	oplus_comm_battery_notify_check(chip);
 	oplus_comm_battery_notify_flag_check(chip);
+
 	if (oplus_gauge_get_batt_num() == 2 &&
 	    !is_support_parallel_battery(chip->gauge_topic) &&
 	    chip->spec.bdd_vbatdiff_mv != 0)
@@ -6367,6 +6596,28 @@ static void oplus_comm_gauge_check_work(struct work_struct *work)
 	oplus_chg_kpoc_power_off_check(chip);
 #endif
 	oplus_comm_hw_iterm_check(chip);
+}
+
+static void oplus_comm_gauge_check_work(struct work_struct *work)
+{
+	struct oplus_chg_comm *chip =
+		container_of(work, struct oplus_chg_comm, gauge_check_work);
+	static unsigned long count_time;
+
+	if (IS_ERR_OR_NULL(chip->gauge_topic)) {
+		chg_err("gauge topic not ready\n");
+		return;
+	}
+
+	oplus_comm_update_gauge_snapshot(chip);
+	oplus_comm_smooth_soc_update(chip, false, true);
+	oplus_comm_check_shell_temp(chip, true);
+	oplus_comm_check_temp_region(chip);
+	cancel_delayed_work(&chip->ui_soc_update_work);
+	schedule_delayed_work(&chip->ui_soc_update_work, 0);
+
+	oplus_comm_gauge_periodic_checks(chip, &count_time);
+	oplus_comm_gauge_always_checks(chip);
 }
 
 static void oplus_comm_gauge_remuse_work(struct work_struct *work)
@@ -6403,6 +6654,10 @@ static void oplus_comm_get_vol(struct oplus_chg_comm *chip)
 	if (is_support_parallel_battery(chip->gauge_topic)) {
 		if (is_main_gauge_topic_available(chip)) {
 			oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_VOL_MAX,
+						&data, true);
+			chip->vbat_mv = data.intval;
+		} else if (oplus_gauge_connect_is_parallel_total_branch(chip->gauge_topic)) {
+			oplus_mms_get_item_data(chip->gauge_topic, GAUGE_ITEM_VOL_MAX,
 						&data, true);
 			chip->vbat_mv = data.intval;
 		}
@@ -6503,6 +6758,7 @@ static void oplus_comm_gauge_subs_callback(struct mms_subscribe *subs,
 					rc);
 			} else {
 				chip->hmac = !!data.intval;
+				oplus_comm_apply_hmac_level(chip);
 			}
 			break;
 		case GAUGE_ITEM_VBAT_UV:
@@ -6585,6 +6841,7 @@ static void oplus_comm_subscribe_gauge_topic(struct oplus_mms *topic,
 	} else {
 		chip->hmac = !!data.intval;
 	}
+	oplus_comm_apply_hmac_level(chip);
 	rc = oplus_mms_get_item_data(topic, GAUGE_ITEM_AUTH, &data,
 				true);
 	if (rc < 0) {
@@ -7368,6 +7625,13 @@ static void oplus_comm_offline_clean_process(struct oplus_chg_comm *chip)
 }
 
 #define OFFLINE_CLEAN_DELAY 500
+
+static void oplus_comm_flash_mode_boost_now(struct oplus_chg_comm *chip)
+{
+	if (chip->flash_mode)
+		mod_delayed_work(system_wq, &chip->flash_mode_boost_work, 0);
+}
+
 static void oplus_comm_plugin_work(struct work_struct *work)
 {
 	struct oplus_chg_comm *chip =
@@ -7470,7 +7734,7 @@ static void oplus_comm_plugin_work(struct work_struct *work)
 		}
 		vote(chip->chg_suspend_votable, CHG_LIMIT_CHG_VOTER, false, 0, false);
 		vote(chip->chg_disable_votable, CHG_LIMIT_CHG_VOTER, false, 0, false);
-		vote(chip->chg_disable_votable, FLASH_MODE_VOTER, false, 0, false);
+		oplus_comm_flash_mode_boost_now(chip);
 		oplus_comm_check_fcc_gear(chip, true);
 	}
 
@@ -8958,21 +9222,72 @@ static bool oplus_comm_parse_from_cmdline(struct oplus_chg_comm *chip)
 	return false;
 }
 
+static void oplus_comm_parse_ui_soc_smooth_table_dt(struct oplus_chg_comm *chip, struct device_node *node)
+{
+	int rc = 0;
+	int i = 0, j = 0, len = 0;
+	int (*dynamic_table)[RESERVE_SOC_MAX];
+	int expected_len = (RESERVE_SOC_MAX + 1) * RESERVE_SOC_MAX;
+	u32 tmp_table[(RESERVE_SOC_MAX + 1) * RESERVE_SOC_MAX];
+
+	if (!node) {
+		chg_err("Invalid parameters passed\n");
+		return;
+	}
+
+	len = of_property_count_u32_elems(node, "oplus,ui_soc_smooth_table");
+	if (len > 0) {
+		if (len != expected_len) {
+			chg_err("ui_soc_smooth_table length invalid: len=%d (expected %d), use default\n", len, expected_len);
+			return;
+		}
+
+		rc = of_property_read_u32_array(node, "oplus,ui_soc_smooth_table", tmp_table,
+				(RESERVE_SOC_MAX + 1) * RESERVE_SOC_MAX);
+		if (rc < 0) {
+			chg_err("get oplus,ui_soc_smooth_table, use default\n");
+			return;
+		}
+
+		dynamic_table = devm_kzalloc(chip->dev,
+					sizeof(int) * (RESERVE_SOC_MAX + 1) * RESERVE_SOC_MAX, GFP_KERNEL);
+		if (dynamic_table) {
+			for (i = 0; i < RESERVE_SOC_MAX + 1; i++) {
+				for (j = 0; j < RESERVE_SOC_MAX; j++) {
+					dynamic_table[i][j] = (int)tmp_table[i * RESERVE_SOC_MAX + j];
+				}
+			}
+			chip->ui_soc_smooth_table = dynamic_table;
+			chg_info("use dts ui_soc_smooth_table, elements=%d\n", len);
+		} else {
+			chg_err("alloc ui_soc_smooth_table failed, use default\n");
+		}
+	} else {
+		chg_info("no dts ui_soc_smooth_table, use default\n");
+		return;
+	}
+}
+
 static void oplus_comm_parse_smooth_soc_dt(struct oplus_chg_comm *chip)
 {
 	struct device_node *node = oplus_get_node_by_type(chip->dev->of_node);
 	struct oplus_comm_config *config = &chip->config;
 	int rc;
 
+	chip->ui_soc_smooth_table = ui_soc_smooth_table;
+
 	if (oplus_comm_reserve_soc_by_rus(chip)) {
 		config->smooth_switch = true;
 		config->reserve_soc = chip->rsd.rus_reserve_soc;
+		oplus_comm_parse_ui_soc_smooth_table_dt(chip, node);
 	} else {
 		config->smooth_switch = of_property_read_bool(node, "oplus,smooth_switch");
 		if (config->smooth_switch) {
 			rc = of_property_read_u32(node, "oplus,reserve_chg_soc", &config->reserve_soc);
 			if (rc)
 				config->reserve_soc = RESERVE_SOC_DEFAULT;
+
+			oplus_comm_parse_ui_soc_smooth_table_dt(chip, node);
 		}
 		chg_info("read from dts %d %d\n", config->smooth_switch, config->reserve_soc);
 	}
@@ -9785,7 +10100,15 @@ static int oplus_comm_parse_dt(struct oplus_chg_comm *comm_dev)
 		config->chg_shutdown_max_mv = -EINVAL;
 	config->dual_panel_support = of_property_read_bool(node, "oplus,dual_panel_support");
 	config->not_pop_up = of_property_read_bool(node, "oplus,not_pop_up");
-	chg_info("not_pop_up = %d\n", config->not_pop_up);
+	rc = of_property_read_u32(node, "oplus,hmac_func_level", &config->hmac_func_level);
+	if (rc < 0) {
+		config->hmac_func_level = OPLUS_HMAC_LEVEL_FULL_FEATURE;
+	} else if (config->hmac_func_level > OPLUS_HMAC_LEVEL_DISABLE)
+		config->hmac_func_level = OPLUS_HMAC_LEVEL_DISABLE;
+	if (config->hmac_func_level >= OPLUS_HMAC_LEVEL_NO_POPUP)
+		config->not_pop_up = true;
+	chg_info("not_pop_up = %d, hmac_func_level = %u\n",
+		 config->not_pop_up, config->hmac_func_level);
 
 	comm_dev->use_pm_power_off_with_hightemp = of_property_read_bool(node, "oplus,pm_power_off_with_hightemp");
 	chg_info("comm_dev->use_pm_power_off_with_hightemp = %d\n", comm_dev->use_pm_power_off_with_hightemp);
@@ -10397,7 +10720,8 @@ static ssize_t proc_hmac_read(struct file *filp, char __user *buff,
 		return -EFAULT;
 
 	chip->hmac = oplus_gauge_get_batt_hmac();
-	if (chip->hmac || chip->config.not_pop_up)
+	oplus_comm_apply_hmac_level(chip);
+	if (chip->hmac || oplus_comm_hmac_report_suppressed(chip))
 		buf[0] = '1';
 	else
 		buf[0] = '0';
@@ -11292,6 +11616,7 @@ static void oplus_comm_flash_mode_boost_work(struct work_struct *work)
 	struct oplus_chg_comm *chip = container_of(dwork, struct oplus_chg_comm, flash_mode_boost_work);
 
 	chg_info("start boost\n");
+	chip->flash_mode = false;
 	oplus_set_flash_mode(chip, false);
 }
 
@@ -11302,10 +11627,19 @@ static void oplus_comm_flash_mode_enable_chg(struct oplus_chg_comm *chip)
 		return;
 	}
 
-	if (is_wired_icl_votable_available(chip))
-		rerun_election(chip->wired_icl_votable, true);
 	if (is_wired_charging_disable_votable_available(chip))
 		vote(chip->wired_charging_disable_votable, FLASH_MODE_VOTER, false, 0, false);
+
+	if (is_wired_icl_votable_available(chip))
+		rerun_election(chip->wired_icl_votable, true);
+}
+
+static void oplus_comm_flash_mode_enable_chg_work(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	struct oplus_chg_comm *chip = container_of(dwork, struct oplus_chg_comm, flash_mode_enable_chg_work);
+
+	oplus_comm_flash_mode_enable_chg(chip);
 }
 
 static void oplus_comm_offline_clean_work(struct work_struct *work)
@@ -11317,10 +11651,34 @@ static void oplus_comm_offline_clean_work(struct work_struct *work)
 		oplus_comm_offline_clean_process(chip);
 }
 
-void oplus_chg_set_camera_on(bool val)
+static void oplus_comm_wait_flash_safety_vbus(void)
 {
 	int count = FLASH_MODE_SAFETY_VOLTAGE_DETECT_COUNT;
-	int vbus_volt = 0;
+	int vbus_volt = oplus_wired_get_vbus();
+
+	chg_info("vbus_volt=%dmv\n", vbus_volt);
+	while (vbus_volt > FLASH_MODE_SAFETY_VOLTAGE && count > 0) {
+		msleep(FLASH_MODE_SAFETY_VOLTAGE_QUERY_INTERVAL);
+		vbus_volt = oplus_wired_get_vbus();
+		chg_info("vbus_volt=%dmv\n", vbus_volt);
+		count--;
+	}
+}
+
+static void oplus_comm_flash_mode_exit_sched(struct oplus_chg_comm *chip)
+{
+	if (!chip->flash_mode)
+		return;
+	if (!chip->wired_online) {
+		oplus_comm_flash_mode_boost_now(chip);
+	} else {
+		schedule_delayed_work(&chip->flash_mode_boost_work, msecs_to_jiffies(FLASH_MODE_DELAY));
+		schedule_delayed_work(&chip->flash_mode_enable_chg_work, msecs_to_jiffies(FLASH_MODE_HW_SETTLE));
+	}
+}
+
+void oplus_chg_set_camera_on(bool val)
+{
 	struct oplus_chg_comm *chip = g_comm_dev;
 
 	if (!chip || !chip->wired_topic)
@@ -11328,29 +11686,28 @@ void oplus_chg_set_camera_on(bool val)
 
 	chg_info("set flash mode to %s\n", val ? "true" : "false");
 
-	chip->flash_mode = val;
 	if (val) {
-		oplus_set_flash_mode(chip, val);
+		chip->flash_mode = true;
+		oplus_set_flash_mode(chip, true);
 		cancel_delayed_work_sync(&chip->flash_mode_boost_work);
-		vbus_volt = oplus_wired_get_vbus();
-		chg_info("vbus_volt=%dmv\n", vbus_volt);
-		while (vbus_volt > FLASH_MODE_SAFETY_VOLTAGE && count > 0) {
-			msleep(FLASH_MODE_SAFETY_VOLTAGE_QUERY_INTERVAL);
-			vbus_volt = oplus_wired_get_vbus();
-			chg_info("vbus_volt=%dmv\n", vbus_volt);
-			count--;
-		}
+		cancel_delayed_work(&chip->flash_mode_enable_chg_work);
+		oplus_comm_wait_flash_safety_vbus();
 		if (is_flash_mode_votable_available(chip))
 			vote(chip->flash_mode_votable, FLASH_MODE_VOTER, true, 1, false);
 	} else {
 		if (is_flash_mode_votable_available(chip))
 			vote(chip->flash_mode_votable, FLASH_MODE_VOTER, false, 0, false);
-		schedule_delayed_work(&chip->flash_mode_boost_work, msecs_to_jiffies(FLASH_MODE_DELAY));
-		oplus_comm_flash_mode_enable_chg(chip);
+		oplus_comm_flash_mode_exit_sched(chip);
 	}
 	return;
 }
 EXPORT_SYMBOL(oplus_chg_set_camera_on);
+
+static void oplus_comm_init_flash_mode_works(struct oplus_chg_comm *chip)
+{
+	INIT_DELAYED_WORK(&chip->flash_mode_boost_work, oplus_comm_flash_mode_boost_work);
+	INIT_DELAYED_WORK(&chip->flash_mode_enable_chg_work, oplus_comm_flash_mode_enable_chg_work);
+}
 
 static int oplus_comm_driver_probe(struct platform_device *pdev)
 {
@@ -11435,9 +11792,9 @@ static int oplus_comm_driver_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&comm_dev->dec_vol_info_trigger_work, oplus_chg_track_dec_vol_info_trigger_work);
 	INIT_DELAYED_WORK(&comm_dev->gauge_r_info_work, oplus_chg_track_gauge_r_info_trigger_work);
 	INIT_DELAYED_WORK(&comm_dev->offline_clean_work, oplus_comm_offline_clean_work);
-	INIT_DELAYED_WORK(&comm_dev->flash_mode_boost_work, oplus_comm_flash_mode_boost_work);
 	INIT_DELAYED_WORK(&comm_dev->iterm_check_work, oplus_comm_iterm_check_work);
 	INIT_DELAYED_WORK(&comm_dev->passed_q_save_work, oplus_comm_passed_q_save_work);
+	oplus_comm_init_flash_mode_works(comm_dev);
 #ifdef CONFIG_OPLUS_CHARGER_MTK
 #ifdef CONFIG_MTK_KERNEL_POWER_OFF_CHARGING
 	INIT_DELAYED_WORK(&comm_dev->power_off_check_work, oplus_chg_power_off_check_work);

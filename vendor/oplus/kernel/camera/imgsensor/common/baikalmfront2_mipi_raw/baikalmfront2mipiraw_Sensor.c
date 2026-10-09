@@ -609,7 +609,7 @@ static struct subdrv_mode_struct mode_struct[] = {
 			.dphy_trail = 77,
 		},
 		.sensor_setting_info = {
-			.sensor_scenario_usage = NORMAL_MASK,
+			.sensor_scenario_usage = UNUSE_MASK,
 			.equivalent_fps = 30,
 		},
 	},
@@ -659,7 +659,7 @@ static struct subdrv_mode_struct mode_struct[] = {
 			.dphy_trail = 77,
 		},
 		.sensor_setting_info = {
-			.sensor_scenario_usage = NORMAL_MASK,
+			.sensor_scenario_usage = UNUSE_MASK,
 			.equivalent_fps = 30,
 		},
 	},

@@ -29,6 +29,10 @@
 #include "conn_dbg.h"
 #endif
 
+#ifdef OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT
+#include "oplus_wifi_rx_return_task.h"
+#endif /* OPLUS_FEATURE_WIFI_RX_RETURN_TASK_BY_PROJECT */
+
 /*******************************************************************************
  *                              C O N S T A N T S
  *******************************************************************************
@@ -3254,7 +3258,10 @@ void wlanReturnPacketDelaySetupTimeout(struct ADAPTER
 				       *prAdapter, uintptr_t ulParamPtr)
 {
 #if (CFG_SUPPORT_RETURN_TASK == 1)
-	kal_tasklet_hi_schedule(&prAdapter->prGlueInfo->rRxRfbRetTask);
+	if (IS_RX_RFB_RETURN_TASK_ENABLED(prAdapter))
+		kal_tasklet_hi_schedule(&prAdapter->prGlueInfo->rRxRfbRetTask);
+	else
+		wlanReturnPacketDelaySetup(prAdapter);
 #elif CFG_SUPPORT_RETURN_WORK
 	kalRxRfbReturnWorkSchedule(prAdapter->prGlueInfo);
 #else

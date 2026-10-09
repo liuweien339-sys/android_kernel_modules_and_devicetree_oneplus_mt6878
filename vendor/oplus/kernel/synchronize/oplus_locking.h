@@ -117,24 +117,27 @@ static inline bool locking_opt_debug(int debug)
 	return g_opt_debug & debug;
 }
 
+void register_percpu_rwsem_vendor_hooks(void);
 void register_rwsem_vendor_hooks(void);
 void register_mutex_vendor_hooks(void);
 void register_futex_vendor_hooks(void);
 void register_monitor_vendor_hooks(void);
+void register_lazy_vendor_hooks(void);
 void lk_sysfs_init(void);
 #ifdef CONFIG_OPLUS_LOCKING_MONITOR
 int kern_lstat_init(void);
 #endif
 
+void unregister_percpu_rwsem_vendor_hooks(void);
 void unregister_rwsem_vendor_hooks(void);
 void unregister_mutex_vendor_hooks(void);
 void unregister_futex_vendor_hooks(void);
 void unregister_monitor_vendor_hooks(void);
+void unregister_lazy_vendor_hooks(void);
 void lk_sysfs_exit(void);
 #ifdef CONFIG_OPLUS_LOCKING_MONITOR
 void kern_lstat_exit(void);
 #endif
-#endif /* _OPLUS_LOCKING_MAIN_H_ */
 
 static inline struct oplus_task_struct *get_oplus_task_struct(struct task_struct *t)
 {
@@ -152,4 +155,6 @@ static inline struct oplus_task_struct *get_oplus_task_struct(struct task_struct
 }
 
 void locking_record_switch_in_cs(struct task_struct *tsk);
+
+#endif /* _OPLUS_LOCKING_MAIN_H_ */
 

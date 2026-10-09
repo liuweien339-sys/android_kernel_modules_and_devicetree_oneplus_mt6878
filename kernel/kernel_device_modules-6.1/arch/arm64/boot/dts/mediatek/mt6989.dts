@@ -18747,7 +18747,7 @@ tboard_thermistor1: thermal-ntc1@1cc00554 {
 
 &i2c1 {
 	rt5133: rt5133@18 {
-		status = "ok";
+		status = "disabled";
 		compatible = "richtek,rt5133";
 		reg = <0x18>;
 		wakeup-source;

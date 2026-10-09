@@ -5,7 +5,13 @@
 
 
 #include <linux/version.h>
+#if IS_ENABLED(CONFIG_MTK_GPU_MT6878_SUPPORT)
+#include <linux/kthread.h>
+#include <linux/sched.h>
+#include <uapi/linux/sched/types.h>
+#else
 #include <linux/workqueue.h>
+#endif/* CONFIG_MTK_GPU_MT6878_SUPPORT */
 #include <linux/sched/clock.h>
 #include <linux/atomic.h>
 
@@ -61,11 +67,22 @@ static struct hrtimer g_HT_hwvsync_emu;
 
 #include "ged_dvfs.h"
 #include "ged_global.h"
-
+#if IS_ENABLED(CONFIG_MTK_GPU_MT6878_SUPPORT)
+static struct kthread_worker *g_psNotifyWorker;
+#else
 static struct workqueue_struct *g_psNotifyWorkQueue;
-
+#endif/* CONFIG_MTK_GPU_MT6878_SUPPORT */
 static struct mutex gsVsyncStampLock;
 
+#if IS_ENABLED(CONFIG_MTK_GPU_MT6878_SUPPORT)
+struct GED_NOTIFY_SW_SYNC {
+	struct kthread_work	sWork;
+	unsigned long t;
+	long phase;
+	unsigned long ul3DFenceDoneTime;
+	bool bUsed;
+};
+#else
 struct GED_NOTIFY_SW_SYNC {
 	struct work_struct	sWork;
 	unsigned long t;
@@ -73,7 +90,7 @@ struct GED_NOTIFY_SW_SYNC {
 	unsigned long ul3DFenceDoneTime;
 	bool bUsed;
 };
-
+#endif/* CONFIG_MTK_GPU_MT6878_SUPPORT */
 struct ged_gpu_power_state_time {
 	//Unit: ns
 	u64 start_ts;
@@ -208,7 +225,11 @@ void ged_set_prev_policy_state(enum gpu_dvfs_policy_state state)
 }
 
 static unsigned long long sw_vsync_ts;
+#if IS_ENABLED(CONFIG_MTK_GPU_MT6878_SUPPORT)
+static void ged_notify_sw_sync_work_handle(struct kthread_work *psWork)
+#else
 static void ged_notify_sw_sync_work_handle(struct work_struct *psWork)
+#endif/* CONFIG_MTK_GPU_MT6878_SUPPORT */
 {
 	struct GED_NOTIFY_SW_SYNC *psNotify =
 		GED_CONTAINER_OF(psWork, struct GED_NOTIFY_SW_SYNC, sWork);
@@ -303,7 +324,11 @@ void timer_switch_locked(bool bTock)
 		g_timer_on_ts = ged_get_time();
 }
 
+#if IS_ENABLED(CONFIG_MTK_GPU_MT6878_SUPPORT)
+static void ged_timer_switch_work_handle(struct kthread_work *psWork)
+#else
 static void ged_timer_switch_work_handle(struct work_struct *psWork)
+#endif/* CONFIG_MTK_GPU_MT6878_SUPPORT */
 {
 	struct GED_NOTIFY_SW_SYNC *psNotify =
 		GED_CONTAINER_OF(psWork, struct GED_NOTIFY_SW_SYNC, sWork);
@@ -533,10 +558,17 @@ enum hrtimer_restart ged_sw_vsync_check_cb(struct hrtimer *timer)
 			&& (temp - g_ns_gpu_on_ts > GED_DVFS_TIMER_TIMEOUT)) {
 			if (psNotify && psNotify->bUsed == false) {
 				psNotify->bUsed = true;
+#if IS_ENABLED(CONFIG_MTK_GPU_MT6878_SUPPORT)
+				kthread_init_work(&psNotify->sWork,
+					ged_timer_switch_work_handle);
+				kthread_queue_work(g_psNotifyWorker,
+					&psNotify->sWork);
+#else
 				INIT_WORK(&psNotify->sWork,
 					ged_timer_switch_work_handle);
 				queue_work(g_psNotifyWorkQueue,
 					&psNotify->sWork);
+#endif/* CONFIG_MTK_GPU_MT6878_SUPPORT */
 				timer_switch_locked(false);
 			}
 #ifdef GED_DVFS_DEBUG
@@ -549,11 +581,19 @@ enum hrtimer_restart ged_sw_vsync_check_cb(struct hrtimer *timer)
 		if (psNotify) {
 			if (psNotify->bUsed == false) {
 				psNotify->bUsed = true;
+#if IS_ENABLED(CONFIG_MTK_GPU_MT6878_SUPPORT)
+				kthread_init_work(&psNotify->sWork,
+					ged_notify_sw_sync_work_handle);
+				psNotify->phase = GED_DVFS_TIMER_BACKUP;
+				psNotify->ul3DFenceDoneTime = 0;
+				kthread_queue_work(g_psNotifyWorker, &psNotify->sWork);
+#else
 				INIT_WORK(&psNotify->sWork,
 					ged_notify_sw_sync_work_handle);
 				psNotify->phase = GED_DVFS_TIMER_BACKUP;
 				psNotify->ul3DFenceDoneTime = 0;
 				queue_work(g_psNotifyWorkQueue, &psNotify->sWork);
+#endif/* CONFIG_MTK_GPU_MT6878_SUPPORT */
 #ifdef GED_DVFS_DEBUG
 				ged_log_buf_print(ghLogBuf_DVFS,
 					"[GED_K] Timer queue to kick (ts=%llu)", temp);
@@ -1009,11 +1049,27 @@ EXPORT_SYMBOL(ged_dvfs_query_power_state_time);
 
 GED_ERROR ged_notify_sw_vsync_system_init(void)
 {
+#if IS_ENABLED(CONFIG_MTK_GPU_MT6878_SUPPORT)
+	int ret = 0;
+	struct sched_param param = { .sched_priority = 1 };
+
+	g_psNotifyWorker = kthread_create_worker(0, "ged_notify_sw_vsync");
+	ged_log_buf_print(ghLogBuf_DVFS, "kthread_create_worker %p", g_psNotifyWorker);
+	if (IS_ERR(g_psNotifyWorker)) {
+		ged_log_buf_print(ghLogBuf_DVFS, "Failed to allocate kbase dev worker\n");
+		return GED_ERROR_OOM;
+	}
+	ret = sched_setscheduler_nocheck(g_psNotifyWorker->task, SCHED_FIFO, &param);
+	if (ret != 0)
+		ged_log_buf_print(ghLogBuf_DVFS, "Failed to set priority ged_notify_sw_vsync %d\n", ret);
+
+#else
 	g_psNotifyWorkQueue = alloc_ordered_workqueue("ged_notify_sw_vsync",
 						WQ_HIGHPRI | WQ_FREEZABLE | WQ_MEM_RECLAIM);
 
 	if (g_psNotifyWorkQueue == NULL)
 		return GED_ERROR_OOM;
+#endif/* CONFIG_MTK_GPU_MT6878_SUPPORT */
 
 	mutex_init(&gsVsyncStampLock);
 	mutex_init(&gsVsyncModeLock);
@@ -1052,11 +1108,19 @@ GED_ERROR ged_notify_sw_vsync_system_init(void)
 
 void ged_notify_sw_vsync_system_exit(void)
 {
+#if IS_ENABLED(CONFIG_MTK_GPU_MT6878_SUPPORT)
+	if (!IS_ERR_OR_NULL(g_psNotifyWorker)) {
+		kthread_flush_worker(g_psNotifyWorker);
+		kthread_destroy_worker(g_psNotifyWorker);
+		g_psNotifyWorker = NULL;
+	}
+#else
 	if (g_psNotifyWorkQueue != NULL) {
 		flush_workqueue(g_psNotifyWorkQueue);
 		destroy_workqueue(g_psNotifyWorkQueue);
 		g_psNotifyWorkQueue = NULL;
 	}
+#endif/* CONFIG_MTK_GPU_MT6878_SUPPORT */
 
 #ifdef ENABLE_COMMON_DVFS
 	hrtimer_cancel(&g_HT_hwvsync_emu);

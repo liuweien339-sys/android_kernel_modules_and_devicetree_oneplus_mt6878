@@ -47,11 +47,12 @@
 #include <linux/soc/qcom/smem.h>
 #endif
 
-#define GAUGE_IC_NUM_MAX 2
 #define ERR_COUNT_MAX 3
 #define GAUGE_PARALLEL_IC_NUM_MIN 2
 #define GAUGE_DEFAULT_VOLT_MV		3800
-#define DEFAULT_SOC 50
+#define DEFAULT_SOC   50
+#define DEFAULT_C_SOC 10000
+#define GAUGE_NAME_LENGTH 10
 
 enum fcl_table_type {
 	FCL_EXTERN_GAUGE,
@@ -64,6 +65,9 @@ static void oplus_mms_gauge_get_reserve_calib_info(struct oplus_mms_gauge *chip)
 static int oplus_mms_gauge_push_auth(struct oplus_mms_gauge *chip);
 static int oplus_mms_gauge_push_hmac(struct oplus_mms_gauge *chip);
 static int oplus_mms_gauge_choice_fit_vol(struct oplus_mms_gauge *chip, int gauge_vol);
+static bool wired_charging_disable_votable_available(struct oplus_mms_gauge *chip);
+static bool wls_charging_disable_votable_available(struct oplus_mms_gauge *chip);
+static void oplus_mms_gauge_branch_hw_sleep_sync(struct oplus_mms_gauge *chip);
 
 static int gauge_dbg_tbat = 0;
 module_param(gauge_dbg_tbat, int, 0644);
@@ -111,6 +115,258 @@ static bool is_support_parallel(struct oplus_mms_gauge *chip)
 		return false;
 }
 
+static int oplus_mms_gauge_branch_hw_sleep_apply(struct oplus_mms_gauge *chip, bool sleep)
+{
+	struct oplus_chg_ic_dev *ic;
+	int rc;
+
+	ic = chip->gauge_ic;
+	if (!ic)
+		return -ENODEV;
+	rc = oplus_chg_ic_func(ic, OPLUS_IC_FUNC_GAUGE_SET_HW_SLEEP, sleep);
+	if (rc < 0)
+		chg_err("branch gauge hw sleep=%d err, rc=%d\n", sleep, rc);
+	return rc;
+}
+
+/*
+ * Sleep only when charge is intentionally stopped (limit/MMI/full/unplug).
+ * Do NOT use WIRED_CHARGING_DISABLE effective result: UFCS_VOTER toggles it
+ * during fast-charge negotiation while pack current is still flowing.
+ */
+static bool oplus_mms_gauge_branch_chg_limit_stopped(struct oplus_mms_gauge *chip)
+{
+	struct votable *v;
+
+	v = find_votable("CHG_DISABLE");
+	if (v) {
+		if (get_client_vote(v, CHG_LIMIT_CHG_VOTER) > 0)
+			return true;
+		if (chip->wired_online && !chip->wls_online &&
+		    get_client_vote(v, MMI_CHG_VOTER) > 0)
+			return true;
+	}
+
+	v = find_votable("CHG_SUSPEND");
+	if (v && get_client_vote(v, CHG_LIMIT_CHG_VOTER) > 0)
+		return true;
+
+	return false;
+}
+
+static bool oplus_mms_gauge_branch_full_stopped(struct oplus_mms_gauge *chip)
+{
+	if (chip->wired_online && wired_charging_disable_votable_available(chip) &&
+	    get_client_vote(chip->wired_charging_disable_votable, CHG_FULL_VOTER) > 0)
+		return true;
+
+	if (chip->wls_online && wls_charging_disable_votable_available(chip) &&
+	    get_client_vote(chip->wls_charging_disable_votable, CHG_FULL_VOTER) > 0)
+		return true;
+
+	return false;
+}
+
+static bool oplus_mms_gauge_branch_plc_stopped(struct oplus_mms_gauge *chip)
+{
+	struct votable *v;
+
+	if (!chip || !chip->wired_online)
+		return false;
+
+	v = find_votable("WIRED_CHARGE_SUSPEND");
+	if (v && get_client_vote(v, PLC_VOTER) > 0)
+		return true;
+
+	v = find_votable("WIRED_CHARGING_DISABLE");
+	if (v && get_client_vote(v, PLC_VOTER) > 0)
+		return true;
+
+	return false;
+}
+
+static bool oplus_mms_gauge_branch_should_hw_sleep(struct oplus_mms_gauge *chip)
+{
+	union mms_msg_data data = { 0 };
+
+	if (!chip)
+		return true;
+
+	if (!chip->wired_online && !chip->wls_online)
+		return true;
+
+	if (chip->comm_topic) {
+		if (!oplus_mms_get_item_data(chip->comm_topic, COMM_ITEM_RECHGING,
+					     &data, true) && !!data.intval)
+			return false;
+	}
+
+	if (oplus_mms_gauge_branch_chg_limit_stopped(chip))
+		return true;
+
+	if (oplus_mms_gauge_branch_plc_stopped(chip))
+		return true;
+
+	if (oplus_mms_gauge_branch_full_stopped(chip))
+		return true;
+
+	return false;
+}
+
+static void oplus_mms_gauge_branch_hw_sleep_sync(struct oplus_mms_gauge *chip)
+{
+	bool sleep;
+	bool sleep_now;
+	bool need_apply;
+	int rc;
+
+	if (!oplus_gauge_parallel_total_branch_mode(chip))
+		return;
+
+	sleep = oplus_mms_gauge_branch_should_hw_sleep(chip);
+
+	mutex_lock(&chip->branch_hw_sleep_lock);
+	need_apply = !chip->branch_hw_sleep_valid ||
+		     chip->branch_hw_sleep != sleep;
+	mutex_unlock(&chip->branch_hw_sleep_lock);
+
+	if (!need_apply)
+		return;
+
+	rc = oplus_mms_gauge_branch_hw_sleep_apply(chip, sleep);
+
+	/* Re-check after IC op: wired/wls/votable may have changed during apply. */
+	sleep_now = oplus_mms_gauge_branch_should_hw_sleep(chip);
+
+	mutex_lock(&chip->branch_hw_sleep_lock);
+	if (rc < 0) {
+		chip->branch_hw_sleep_valid = false;
+		mutex_unlock(&chip->branch_hw_sleep_lock);
+		return;
+	}
+
+	if (sleep_now != sleep) {
+		chip->branch_hw_sleep_valid = false;
+		mutex_unlock(&chip->branch_hw_sleep_lock);
+		schedule_work(&chip->branch_hw_sleep_work);
+		return;
+	}
+
+	chip->branch_hw_sleep = sleep;
+	chip->branch_hw_sleep_valid = true;
+	mutex_unlock(&chip->branch_hw_sleep_lock);
+	chg_info("branch gauge hw %s (wired=%d wls=%d)\n",
+		 sleep ? "sleep" : "active", chip->wired_online, chip->wls_online);
+}
+
+static void oplus_mms_gauge_branch_hw_sleep_work_fn(struct work_struct *work)
+{
+	struct oplus_mms_gauge *chip =
+		container_of(work, struct oplus_mms_gauge, branch_hw_sleep_work);
+
+	oplus_mms_gauge_branch_hw_sleep_sync(chip);
+}
+
+static int oplus_gauge_ic_read_curr_batt(struct oplus_chg_ic_dev *ic, int *curr_ma)
+{
+	return oplus_chg_ic_func(ic, OPLUS_IC_FUNC_GAUGE_GET_BATT_CURR, curr_ma);
+}
+
+static int oplus_gauge_ic_read_sub_batt_curr(struct oplus_chg_ic_dev *ic,
+						    int *curr_ma)
+{
+	return oplus_chg_ic_func(ic, OPLUS_IC_FUNC_GAUGE_GET_SUB_BATT_CURR,
+				 curr_ma);
+}
+
+/*
+ * Lockless sleep gate for fill_curr (LOGIC-CHG-MMS-CB-001): stale cache uses
+ * live should_hw_sleep; schedules branch_hw_sleep_work when cache is stale.
+ */
+static bool oplus_gauge_branch_asleep_for_read(struct oplus_mms_gauge *chip)
+{
+	bool sleep, stale, branch_asleep;
+
+	sleep = oplus_mms_gauge_branch_should_hw_sleep(chip);
+	mutex_lock(&chip->branch_hw_sleep_lock);
+	stale = !chip->branch_hw_sleep_valid || chip->branch_hw_sleep != sleep;
+	if (stale)
+		branch_asleep = sleep;
+	else
+		branch_asleep = chip->branch_hw_sleep_valid && chip->branch_hw_sleep;
+	mutex_unlock(&chip->branch_hw_sleep_lock);
+	if (stale)
+		schedule_work(&chip->branch_hw_sleep_work);
+	return branch_asleep;
+}
+
+static void oplus_gauge_parallel_total_branch_fill_curr(struct oplus_mms_gauge *chip,
+					     int *main_curr, int *sub_curr,
+					     int *sub_ibat_rc)
+{
+	struct oplus_chg_ic_dev *ic = chip ? chip->gauge_ic : NULL;
+	int i_total, i_branch;
+	int rc;
+
+	if (!ic) {
+		*main_curr = 0;
+		*sub_curr = 0;
+		if (sub_ibat_rc)
+			*sub_ibat_rc = -ENODEV;
+		return;
+	}
+
+	/*
+	 * parallel_total_branch: I_total must come from pack gauge GET_BATT_CURR
+	 * (bq27541). GET_REAL_TIME_CURR can track branch shunt (CW2217) and make
+	 * i_total ~= i_branch, so main_ibat = i_total - i_branch stays 0.
+	 */
+	rc = oplus_gauge_ic_read_curr_batt(ic, &i_total);
+	if (rc < 0) {
+		chg_err("GET_BATT_CURR failed, rc=%d\n", rc);
+		i_total = 0;
+	}
+
+	if (oplus_gauge_branch_asleep_for_read(chip)) {
+		/* asleep: skip branch shunt read to avoid waking CW2217 */
+		i_branch = 0;
+		if (sub_ibat_rc)
+			*sub_ibat_rc = -EBUSY;
+	} else {
+		rc = oplus_gauge_ic_read_sub_batt_curr(ic, &i_branch);
+		if (sub_ibat_rc)
+			*sub_ibat_rc = rc;
+		if (rc < 0) {
+			chg_err("GET_SUB_BATT_CURR failed, rc=%d\n", rc);
+			i_branch = 0;
+		}
+	}
+	*main_curr = i_total;
+	*sub_curr = i_branch;
+}
+
+int oplus_gauge_parallel_total_branch_get_ibat(struct oplus_mms *topic,
+					       int *main_ibat_ma, int *sub_ibat_ma,
+					       int *sub_ibat_rc, bool realtime)
+{
+	struct oplus_mms_gauge *chip;
+	int i_total, i_branch;
+
+	if (!topic || !main_ibat_ma || !sub_ibat_ma)
+		return -EINVAL;
+	chip = oplus_mms_get_drvdata(topic);
+	if (!chip || !oplus_gauge_parallel_total_branch_mode(chip))
+		return -EINVAL;
+	oplus_gauge_parallel_total_branch_fill_curr(chip, &i_total, &i_branch,
+						    sub_ibat_rc);
+	*main_ibat_ma = i_total - i_branch;
+	*sub_ibat_ma = i_branch;
+	chg_debug("total_branch i_total=%d i_branch=%d main=%d sub=%d rc=%d rt=%d\n",
+		  i_total, i_branch, *main_ibat_ma, *sub_ibat_ma,
+		  sub_ibat_rc ? *sub_ibat_rc : 0, realtime);
+	return 0;
+}
+
 int is_support_parallel_battery(struct oplus_mms *topic)
 {
 	struct oplus_mms_gauge *chip;
@@ -121,6 +377,9 @@ int is_support_parallel_battery(struct oplus_mms *topic)
 	}
 	chip = oplus_mms_get_drvdata(topic);
 
+	if (oplus_gauge_parallel_total_branch_mode(chip))
+		return PARALLEL_CONNECT_TYPE;
+
 	if (!is_support_parallel(chip))
 		return DEFAULT_CONNECT_TYPE;
 
@@ -128,6 +387,18 @@ int is_support_parallel_battery(struct oplus_mms *topic)
 		return SERIAL_CONNECT_TYPE;
 	else
 		return PARALLEL_CONNECT_TYPE;
+}
+
+bool oplus_gauge_connect_is_parallel_total_branch(struct oplus_mms *topic)
+{
+	struct oplus_mms_gauge *chip;
+
+	if (topic == NULL)
+		return false;
+	chip = oplus_mms_get_drvdata(topic);
+	if (chip == NULL)
+		return false;
+	return oplus_gauge_parallel_total_branch_mode(chip);
 }
 
 int oplus_gauge_get_batt_mvolts(void)
@@ -1707,6 +1978,10 @@ static void oplus_mms_gauge_set_batt_full_work(struct work_struct *work)
 	} else {
 		oplus_gauge_set_batt_full(false);
 	}
+
+
+	if (oplus_gauge_parallel_total_branch_mode(chip))
+		oplus_mms_gauge_branch_hw_sleep_sync(chip);
 }
 
 bool oplus_gauge_check_chip_is_null(void)
@@ -2884,6 +3159,26 @@ static int oplus_gauge_fcl_curves_init(struct oplus_mms_gauge *chip)
 
 static int oplus_mms_gauge_virq_register(struct oplus_mms_gauge *chip);
 static int oplus_mms_gauge_topic_init(struct oplus_mms_gauge *chip);
+
+static void oplus_mms_gauge_parse_dt(struct oplus_mms_gauge *chip, struct device_node *node)
+{
+	int rc;
+
+	rc = of_property_read_u32(node, "oplus,sub_btb_curr_limit", &chip->sub_btb_curr_limit);
+	if (rc < 0)
+		chip->sub_btb_curr_limit = BATT_SUB_BTB_ABNORMAL_MAX_CURR;
+
+	chip->support_subboard_ntc = of_property_read_bool(node, "oplus,support_subboard_ntc");
+	chg_info("hmac=%d, support_subboard_ntc=%d, sub_btb_curr_limit=%d, sn_match=%d\n",
+		 chip->hmac, chip->support_subboard_ntc, chip->sub_btb_curr_limit, chip->sn_match);
+
+	chip->check_subboard_ntc_err = false;
+
+	rc = of_property_read_u32(node, "oplus,gauge-workaround-mask", &chip->workaround_mask);
+	if (rc < 0)
+		chip->workaround_mask = 0;
+}
+
 static void oplus_mms_gauge_init_work(struct work_struct *work)
 {
 	struct delayed_work *dwork = to_delayed_work(work);
@@ -3006,15 +3301,7 @@ static void oplus_mms_gauge_init_work(struct work_struct *work)
 	chip->sn_match = oplus_mms_gauge_get_sn_match(chip);
 	chip->parallel_hamc = true;
 
-	rc = of_property_read_u32(node, "oplus,sub_btb_curr_limit", &chip->sub_btb_curr_limit);
-	if (rc < 0)
-		chip->sub_btb_curr_limit = BATT_SUB_BTB_ABNORMAL_MAX_CURR;
-
-	chip->support_subboard_ntc = of_property_read_bool(node, "oplus,support_subboard_ntc");
-	chg_info("hmac=%d, support_subboard_ntc=%d, sub_btb_curr_limit=%d, sn_match=%d\n",
-		  chip->hmac, chip->support_subboard_ntc, chip->sub_btb_curr_limit, chip->sn_match);
-
-	chip->check_subboard_ntc_err = false;
+	oplus_mms_gauge_parse_dt(chip, node);
 
 	oplus_gauge_parse_deep_spec(chip);
 
@@ -3405,6 +3692,14 @@ static bool wired_charging_disable_votable_available(
 		chip->wired_charging_disable_votable =
 			find_votable("WIRED_CHARGING_DISABLE");
 	return !!chip->wired_charging_disable_votable;
+}
+
+static bool wls_charging_disable_votable_available(struct oplus_mms_gauge *chip)
+{
+	if (!chip->wls_charging_disable_votable)
+		chip->wls_charging_disable_votable =
+			find_votable("WLS_CHARGING_DISABLE");
+	return !!chip->wls_charging_disable_votable;
 }
 
 static void oplus_mms_gauge_check_imp_model(struct oplus_mms *mms)
@@ -3979,6 +4274,15 @@ static int oplus_mms_sub_gauge_update_curr(struct oplus_mms *mms, union mms_msg_
 		return -EINVAL;
 	}
 	chip = oplus_mms_get_drvdata(mms);
+	if (oplus_gauge_parallel_total_branch_mode(chip)) {
+		int i_total, i_branch;
+		oplus_gauge_parallel_total_branch_fill_curr(chip, &i_total, &i_branch, NULL);
+		if (strcmp("gauge:0", mms->desc->name) == 0)
+			curr = i_total - i_branch;
+		else
+			curr = i_branch;
+		goto end;
+	}
 	if (strcmp("gauge:0", mms->desc->name) == 0)
 		gauge_index = chip->main_gauge;
 	else
@@ -4161,7 +4465,7 @@ static int oplus_mms_sub_gauge_update_temp(struct oplus_mms *mms, union mms_msg_
 	rc = oplus_chg_ic_func(chip->gauge_ic_comb[gauge_index],
 		OPLUS_IC_FUNC_GAUGE_GET_BATT_TEMP, &temp);
 	if (rc < 0) {
-		chg_err("get battery current error, rc=%d\n", rc);
+		chg_err("get battery temp error, rc=%d\n", rc);
 		temp = GAUGE_INVALID_TEMP;
 	}
 
@@ -5669,6 +5973,12 @@ static void oplus_mms_gauge_comm_subs_callback(struct mms_subscribe *subs,
 			break;
 		case COMM_ITEM_CHG_FULL:
 			schedule_work(&chip->set_gauge_batt_full_work);
+			schedule_work(&chip->branch_hw_sleep_work);
+			break;
+		case COMM_ITEM_RECHGING:
+		case COMM_ITEM_CHARGING_DISABLE:
+		case COMM_ITEM_CHARGE_SUSPEND:
+			schedule_work(&chip->branch_hw_sleep_work);
 			break;
 		case COMM_ITEM_BATT_CV_FULL:
 			oplus_mms_get_item_data(chip->comm_topic, id, &data, false);
@@ -5741,6 +6051,7 @@ static void oplus_mms_gauge_subscribe_comm_topic(struct oplus_mms *topic,
 
 	schedule_work(&chip->update_change_work);
 
+	oplus_mms_gauge_branch_hw_sleep_sync(chip);
 	/* when bootup, check the btb state. */
 	schedule_work(&chip->sub_btb_state_change_handler_work);
 	schedule_delayed_work(&chip->gauge_cuv_state_work, msecs_to_jiffies(20000));
@@ -5853,6 +6164,7 @@ static void oplus_mms_gauge_wired_subs_callback(struct mms_subscribe *subs,
 			if (chip->wired_online != data.intval)
 				schedule_work(&chip->set_fast_sampling_work);
 			chip->wired_online = data.intval;
+			schedule_work(&chip->branch_hw_sleep_work);
 			schedule_work(&chip->update_change_work);
 			oplus_gauge_deep_dischg_check(chip);
 			if (!chip->wired_online) {
@@ -5925,6 +6237,7 @@ static void oplus_mms_gauge_subscribe_wired_topic(struct oplus_mms *topic,
 	chip->wired_online = !!data.intval;
 	schedule_work(&chip->set_fast_sampling_work);
 	schedule_work(&chip->update_change_work);
+	oplus_mms_gauge_branch_hw_sleep_sync(chip);
 	oplus_mms_gauge_deep_dischg_init(chip);
 	if (chip->deep_spec.sili_err)
 		oplus_mms_gauge_push_auth(chip);
@@ -6269,6 +6582,8 @@ static void oplus_mms_gauge_wls_subs_callback(struct mms_subscribe *subs,
 			if (chip->wls_online != !!data.intval)
 				schedule_work(&chip->set_fast_sampling_work);
 			chip->wls_online = !!data.intval;
+			oplus_mms_gauge_branch_hw_sleep_sync(chip);
+			schedule_work(&chip->branch_hw_sleep_work);
 			schedule_work(&chip->update_change_work);
 			oplus_gauge_deep_dischg_check(chip);
 			break;
@@ -6307,6 +6622,7 @@ static void oplus_mms_gauge_subscribe_wls_topic(struct oplus_mms *topic, void *p
 	schedule_work(&chip->set_fast_sampling_work);
 	if (chip->wls_online)
 		schedule_work(&chip->update_change_work);
+	oplus_mms_gauge_branch_hw_sleep_sync(chip);
 }
 
 static void oplus_mms_gauge_ufcs_subs_callback(struct mms_subscribe *subs,
@@ -6412,7 +6728,6 @@ static void oplus_mms_gauge_subscribe_cpa_topic(struct oplus_mms *topic, void *p
 		chg_err("subscribe cpa topic error, rc=%ld\n", PTR_ERR(chip->cpa_subs));
 }
 
-#define GAUGE_NAME_LENGTH 10
 static int oplus_mms_gauge_topic_init(struct oplus_mms_gauge *chip)
 {
 	struct oplus_mms_config mms_cfg = {};
@@ -6514,6 +6829,9 @@ static int oplus_mms_gauge_topic_init(struct oplus_mms_gauge *chip)
 		if (rc < 0)
 			chg_err("disabe GAUGE_ITEM_RATIO_LIMIT_CURR fail rc=%d\n", rc);
 	}
+
+	oplus_mms_gauge_branch_hw_sleep_sync(chip);
+
 	return 0;
 }
 
@@ -6863,6 +7181,7 @@ static int oplus_mms_gauge_probe(struct platform_device *pdev)
 	of_platform_populate(chip->dev->of_node, NULL, NULL, chip->dev);
 
 	mutex_init(&chip->deep_spec.lock);
+	mutex_init(&chip->branch_hw_sleep_lock);
 
 	chip->gauge_update_votable =
 		create_votable("GAUGE_UPDATE", VOTE_MIN,
@@ -6926,6 +7245,7 @@ static int oplus_mms_gauge_probe(struct platform_device *pdev)
 	INIT_WORK(&chip->gauge_update_work, oplus_mms_gauge_gauge_update_work);
 	INIT_WORK(&chip->gauge_set_curve_work, oplus_mms_gauge_set_curve_work);
 	INIT_WORK(&chip->set_gauge_batt_full_work, oplus_mms_gauge_set_batt_full_work);
+	INIT_WORK(&chip->branch_hw_sleep_work, oplus_mms_gauge_branch_hw_sleep_work_fn);
 	INIT_WORK(&chip->update_super_endurance_mode_status_work,
 		  oplus_mms_gauge_update_super_endurance_mode_status_work);
 	INIT_WORK(&chip->sub_btb_state_change_handler_work,

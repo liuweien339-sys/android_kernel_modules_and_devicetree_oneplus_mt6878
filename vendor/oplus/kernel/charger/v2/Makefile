@@ -69,7 +69,12 @@ oplus_chg_v2-y += oplus_batt_bal.o
 oplus_chg_v2-y += oplus_chg_mutual.o
 oplus_chg_v2-y += oplus_reverse_chg.o
 oplus_chg_v2-y += oplus_dischg_boost.o
+oplus_chg_v2-y += oplus_gamepad.o
 oplus_chg_v2-$(CONFIG_OPLUS_CHG_PARALLEL) += oplus_parallel.o
+oplus_chg_v2-$(CONFIG_OPLUS_CHG_PARALLEL) += hal/oplus_virtual_switching.o
+ifneq ($(CONFIG_OPLUS_CHG_PARALLEL),y)
+oplus_chg_v2-y += oplus_batt_parallel.o
+endif
 
 oplus_chg_v2-y += gauge_ic/oplus_hal_bq27541.o
 oplus_chg_v2-$(CONFIG_OPLUS_GAUGE_MPC7022) += gauge_ic/oplus_hal_mpc7022.o
@@ -107,6 +112,7 @@ oplus_chg_v2-y += mms/oplus_mms.o
 oplus_chg_v2-y += mms/oplus_msg_filter.o
 oplus_chg_v2-y += mms/oplus_mms_gauge.o
 oplus_chg_v2-y += mms/oplus_mms_wired.o
+oplus_chg_v2-$(CONFIG_OPLUS_TVS_DAMAGE_SUPPORT) += recovery/oplus_tvs_damage_check.o
 oplus_chg_v2-y += mms/gauge/oplus_sili.o
 oplus_chg_v2-y += mms/sec/oplus_sec.o
 

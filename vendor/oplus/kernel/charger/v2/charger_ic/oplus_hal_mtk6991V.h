@@ -31,6 +31,7 @@
 
 #define CHARGING_INTERVAL	10
 #define CHARGING_FULL_INTERVAL	20
+#define OPLUS_VDM_INFO_MAX	5
 
 #define CHRLOG_ERROR_LEVEL	1
 #define CHRLOG_INFO_LEVEL	2
@@ -372,6 +373,13 @@ enum oplus_sub_btb_adc_index {
 	OPLUS_SUB_BTB_MAX,
 };
 
+#define AICL_POINT_INDEX_MAX 4
+struct aicl_threshold {
+	int vbat_thr;
+	int hw_aicl;
+	int sw_aicl;
+};
+
 struct mtk_charger {
 #ifdef OPLUS_FEATURE_CHG_BASIC
 	struct oplus_chg_ic_dev *ic_dev;
@@ -457,6 +465,11 @@ struct mtk_charger {
 	bool source_plug_out;
 	u32 reverse_chg_svid;
 	int pre_source_vbus;
+
+	/* vdm info */
+	u32 vdm_info_data[OPLUS_VDM_INFO_MAX];
+	int vdm_info_cnt;
+	struct mutex vdm_info_lock;
 
 	/* system lock */
 	spinlock_t slock;
@@ -616,12 +629,15 @@ struct mtk_charger {
 	struct delayed_work sourcecap_done_work;
 	struct delayed_work charger_suspend_recovery_work;
 	struct delayed_work publish_close_cp_item_work;
+	struct work_struct joystick_vdm_work;
 	struct delayed_work svid_check_work;
 	struct delayed_work reverse_chg_svid_check_work;
 	struct delayed_work sink_request_check_work;
 	struct delayed_work source_pdo_check_work;
 	pd_msg_data pdo[PPS_PDO_MAX];
 	int cap_nr;
+	struct aicl_threshold aicl_thr_table[AICL_POINT_INDEX_MAX];
+	bool aicl_thr_table_init;
 #endif
 };
 

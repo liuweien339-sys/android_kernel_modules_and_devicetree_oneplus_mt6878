@@ -5,7 +5,11 @@
 #include <oplus_chg.h>
 
 #define GAUGE_INVALID_TEMP	(-400)
-#define OPLUS_BATTERY_TYPE_LEN 16
+
+/* Must match oplus-chg-8750.h.dtsi and oplus_chg_ic.json oplus_chg_ic_connect_type */
+#ifndef OPLUS_CHG_IC_CONNECT_PARALLEL_TOTAL_BRANCH
+#define OPLUS_CHG_IC_CONNECT_PARALLEL_TOTAL_BRANCH	2
+#endif
 
 enum gauge_topic_item {
 	GAUGE_ITEM_SOC,
@@ -217,15 +221,16 @@ void oplus_gauge_set_plugin_status(void);
 bool oplus_gauge_check_reset_condition(void);
 bool oplus_gauge_reset(void);
 int is_support_parallel_battery(struct oplus_mms *topic);
+bool oplus_gauge_connect_is_parallel_total_branch(struct oplus_mms *topic);
+int oplus_gauge_parallel_total_branch_get_ibat(struct oplus_mms *topic,
+					     int *main_ibat_ma, int *sub_ibat_ma,
+					     int *sub_ibat_rc, bool realtime);
 void oplus_gauge_set_deep_dischg_count(struct oplus_mms *topic, int count);
 int oplus_gauge_show_deep_dischg_count(struct oplus_mms *topic);
 void oplus_gauge_set_deep_count_cali(struct oplus_mms *topic, int val);
 int oplus_gauge_get_deep_count_cali(struct oplus_mms *topic);
 void oplus_gauge_set_deep_dischg_ratio_thr(struct oplus_mms *topic, int ratio);
 int oplus_gauge_get_deep_dischg_ratio_thr(struct oplus_mms *topic);
-int oplus_gauge_get_battery_type_str(char *type);
-struct device_node *oplus_get_node_by_type(struct device_node *father_node);
-struct device_node *oplus_get_node_by_child_gauge(struct device_node *father_node);
 int oplus_gauge_get_battinfo_sn(struct oplus_mms *topic, char *sn_buff, int size_buffer);
 int oplus_gauge_get_sili_alg_application_info(struct oplus_mms *topic, u8 *info, int len);
 int oplus_gauge_get_sili_alg_lifetime_info(struct oplus_mms *mms, u8 *info, int len);

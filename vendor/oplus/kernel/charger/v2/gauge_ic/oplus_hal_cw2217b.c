@@ -32,6 +32,7 @@
 #include <linux/iio/consumer.h>
 #include <linux/kernel.h>
 #include <linux/time.h>
+#include <linux/sched/clock.h>
 #include <linux/sizes.h>
 #ifdef OPLUS_SHA1_HMAC
 #include <linux/random.h>
@@ -50,6 +51,47 @@
 #if IS_ENABLED(CONFIG_HORAE_FLASH_LED_THERMAL)
 #include <soc/oplus/horae_flash_led_temp.h>
 #endif
+
+/* Branch gauge: deferred HW init retry (boot / active wake) */
+#define CW2217_HW_BRINGUP_RETRY_MS		500
+#define CW2217_HW_BRINGUP_RETRY_MAX		10
+
+/* Consecutive I2C bus errors before forcing hw_started=false to break flag dead zone */
+#define CW2217_BRANCH_I2C_FAIL_STREAK_MAX	3
+
+static inline bool cw2217_hw_started(const struct cw_battery *cw_bat)
+{
+	return cw_bat && atomic_read(&cw_bat->hw_started);
+}
+
+static inline void cw2217_hw_started_set(struct cw_battery *cw_bat, bool on)
+{
+	if (cw_bat)
+		atomic_set(&cw_bat->hw_started, on ? 1 : 0);
+}
+
+static inline bool cw2217_sub_curr_filter_running(const struct cw_battery *cw_bat)
+{
+	return cw_bat && atomic_read(&cw_bat->sub_curr_filter_running);
+}
+
+static inline void cw2217_sub_curr_filter_running_set(struct cw_battery *cw_bat,
+						      bool on)
+{
+	if (cw_bat)
+		atomic_set(&cw_bat->sub_curr_filter_running, on ? 1 : 0);
+}
+
+static inline bool cw2217_sub_curr_filter_should_stop(struct cw_battery *cw_bat,
+						      bool check_wq)
+{
+	if (!cw2217_sub_curr_filter_running(cw_bat) || !cw2217_hw_started(cw_bat) ||
+	    atomic_read(&cw_bat->suspended))
+		return true;
+	if (check_wq && !cw_bat->sub_curr_filter_wq)
+		return true;
+	return false;
+}
 
 struct cw_battery *g_cw_bat = NULL;
 struct gauge_track_info_reg {
@@ -86,20 +128,65 @@ void __attribute__((weak)) oplus_vooc_get_fastchg_ing_pfunc(int (*pfunc)(void))
 {
 	return;
 }
+void __attribute__((weak)) oplus_get_gauge_chip_is_null_pfunc(bool (*pfunc)(void))
+{
+	(void)pfunc;
+}
 #else /*IS_ENABLED(CONFIG_OPLUS_ADSP_CHARGER)*/
 void __attribute__((weak)) oplus_get_gauge_chip_is_null_pfunc(bool (*pfunc)(void));
 void __attribute__((weak)) oplus_vooc_get_fastchg_started_pfunc(int (*pfunc)(void));
 void __attribute__((weak)) oplus_vooc_get_fastchg_ing_pfunc(int (*pfunc)(void));
+void __attribute__((weak)) oplus_get_gauge_chip_is_null_pfunc(bool (*pfunc)(void))
+{
+	(void)pfunc;
+}
 #endif /*IS_ENABLED(CONFIG_OPLUS_ADSP_CHARGER)*/
 #endif
 
 static int oplus_get_iio_channel(struct cw_battery *cw_bat, const char *propname,
                         struct iio_channel **chan);
+static void cw2217_schedule_hw_bringup_retry(struct cw_battery *cw_bat);
+static void cw2217_schedule_hw_bringup_retry(struct cw_battery *cw_bat);
+static void cw2217_branch_bringup_complete(struct cw_battery *cw_bat);
+static bool cw2217_branch_offline_func_allowed(enum oplus_chg_ic_func func_id);
+static int cw2217_try_hw_start(struct cw_battery *cw_bat);
+static void cw2217_stop_fg_workqueue(struct cw_battery *cw_bat);
+static void cw2217_probe_abort(struct cw_battery *cw_bat);
+static void cw2217_sub_curr_filter_start(struct cw_battery *cw_bat);
+static void cw2217_sub_curr_filter_stop(struct cw_battery *cw_bat);
+static void cw2217_sub_curr_filter_halt(struct cw_battery *cw_bat);
+static void cw2217_sub_curr_filter_destroy(struct cw_battery *cw_bat);
+static bool cw2217_is_i2c_bus_error(int rc);
+static int cw2217_branch_read_current(struct cw_battery *cw_bat, int *raw_ma);
+
+static int cw2217_check_suspend(struct i2c_client *client)
+{
+	struct cw_battery *cw_bat;
+
+	if (!client)
+		return NUM_0;
+
+	cw_bat = i2c_get_clientdata(client);
+	if (!cw_bat)
+		return NUM_0;
+
+	if (atomic_read(&cw_bat->suspended))
+		return -EBUSY;
+
+	if (!cw2217_hw_started(cw_bat) && !cw_bat->hw_bringup_in_progress)
+		return -EAGAIN;
+
+	return NUM_0;
+}
 
 /* CW2217 iic read function */
 static int cw_read(struct i2c_client *client, unsigned char reg, unsigned char buf[])
 {
 	int ret;
+
+	ret = cw2217_check_suspend(client);
+	if (ret)
+		return ret;
 
 	ret = i2c_smbus_read_i2c_block_data(client, reg, CW_REG_BYTE, buf);
 	if (ret < NUM_0)
@@ -112,6 +199,10 @@ static int cw_read(struct i2c_client *client, unsigned char reg, unsigned char b
 static int cw_write(struct i2c_client *client, unsigned char reg, unsigned char const buf[])
 {
 	int ret;
+
+	ret = cw2217_check_suspend(client);
+	if (ret)
+		return ret;
 
 	ret = i2c_smbus_write_i2c_block_data(client, reg, CW_REG_BYTE, &buf[NUM_0]);
 	if (ret < NUM_0)
@@ -127,6 +218,10 @@ static int cw_read_word(struct i2c_client *client, unsigned char reg, unsigned c
 	unsigned char reg_val[CW_REG_WORD] = { NUM_0, NUM_0 };
 	unsigned int temp_val_buff;
 	unsigned int temp_val_second;
+
+	ret = cw2217_check_suspend(client);
+	if (ret)
+		return ret;
 
 	usleep_range(1000, 1000);
 	ret = i2c_smbus_read_i2c_block_data(client, reg, CW_REG_WORD, reg_val);
@@ -185,6 +280,10 @@ static int cw2217_parse_dt(struct cw_battery *cw_bat)
 
 	cw_bat->ignore_battery_authenticate = of_property_read_bool(node, "oplus,ignore_battery_authenticate");
 	chg_err("ignore_battery_authenticate: %d\n", cw_bat->ignore_battery_authenticate);
+
+	cw_bat->use_as_branch_curr_gauge =
+		of_property_read_bool(node, "oplus,use_as_branch_curr_gauge");
+	chg_info("use_as_branch_curr_gauge: %d\n", cw_bat->use_as_branch_curr_gauge);
 
 	rc = battery_spec_obtaining(cw_bat);
 	if (rc < 0) {
@@ -804,6 +903,9 @@ static void cw_bat_work(struct work_struct *work)
 	delay_work = container_of(work, struct delayed_work, work);
 	cw_bat = container_of(delay_work, struct cw_battery, battery_delay_work);
 
+	if (cw_bat->use_as_branch_curr_gauge)
+		return;
+
 	ret = cw_update_data(cw_bat);
 	if (ret < NUM_0)
 		chg_err("iic read error when update data");
@@ -924,10 +1026,17 @@ static int cw2217_get_battery_soc(void)
         return soc;
 }
 
+/*
+ * OPLUS mA convention (same as BQ27541 oplus_*_get_batt_curr): charging negative, discharging positive.
+ * cw_bat->cw_current stays raw (same sign as cw_update_data log); negate here for IC/MMS consumers.
+ */
 static int cw2217_get_average_current(void)
 {
-        cw_get_current(g_cw_bat);
-	return -g_cw_bat->cw_current;
+	if (!g_cw_bat)
+		return 0;
+	if (cw_get_current(g_cw_bat) < 0)
+		return 0;
+	return -(int)g_cw_bat->cw_current;
 }
 
 static bool cw2217_get_battery_hmac(void)
@@ -1297,6 +1406,16 @@ static int oplus_cw2217b_track_init(struct cw_battery *chip)
 
 static int oplus_cw2217b_init(struct oplus_chg_ic_dev *ic_dev)
 {
+	if (!g_cw_bat)
+		return 0;
+
+	if (g_cw_bat->use_as_branch_curr_gauge) {
+		if (!cw2217_hw_started(g_cw_bat))
+			return 0;
+	} else if (!g_cw_bat->cwfg_workqueue) {
+		return 0;
+	}
+
 	ic_dev->online = true;
 
 	return 0;
@@ -1368,6 +1487,11 @@ static int oplus_cw2217b_get_batt_curr(struct oplus_chg_ic_dev *ic_dev, int *cur
 	if (ic_dev == NULL) {
 		chg_err("oplus_chg_ic_dev is NULL\n");
 		return -ENODEV;
+	}
+
+	if (g_cw_bat && g_cw_bat->use_as_branch_curr_gauge && !cw2217_hw_started(g_cw_bat)) {
+		chg_err("branch curr gauge hw not ready\n");
+		return -EAGAIN;
 	}
 
 	*curr_ma = cw2217_get_average_current();
@@ -1650,6 +1774,330 @@ static int oplus_cw2217_get_subboard_temp(struct oplus_chg_ic_dev *ic_dev, int *
 	return 0;
 }
 
+static int cw2217_branch_set_hw_sleep_sleep(struct cw_battery *cw_bat)
+{
+	int ret;
+
+	cw2217_sub_curr_filter_stop(cw_bat);
+	ret = cw2217_sleep(cw_bat);
+	if (ret < 0)
+		chg_err("cw2217_sleep failed, rc=%d\n", ret);
+	return ret;
+}
+
+static int cw2217_branch_set_hw_sleep_active(struct cw_battery *cw_bat)
+{
+	int ret;
+
+	ret = cw2217_active(cw_bat);
+	if (!ret)
+		cw2217_sub_curr_filter_start(cw_bat);
+	return ret;
+}
+
+static int oplus_cw2217b_set_hw_sleep(struct oplus_chg_ic_dev *ic_dev, bool sleep)
+{
+	if (!ic_dev) {
+		chg_err("oplus_chg_ic_dev is NULL");
+		return -ENODEV;
+	}
+
+	if (!g_cw_bat) {
+		chg_err("g_cw_bat is NULL\n");
+		return -ENODEV;
+	}
+
+	if (!g_cw_bat->use_as_branch_curr_gauge)
+		return 0;
+
+	if (!cw2217_hw_started(g_cw_bat)) {
+		if (!sleep && !atomic_read(&g_cw_bat->suspended)) {
+			g_cw_bat->branch_i2c_fail_streak = 0;
+			g_cw_bat->hw_bringup_retry_cnt = 0;
+			cw2217_schedule_hw_bringup_retry(g_cw_bat);
+		}
+		return -EAGAIN;
+	}
+
+	if (sleep)
+		return cw2217_branch_set_hw_sleep_sleep(g_cw_bat);
+	return cw2217_branch_set_hw_sleep_active(g_cw_bat);
+}
+
+static void cw2217_sub_curr_filter_reset(struct cw_battery *cw_bat)
+{
+	if (!cw_bat)
+		return;
+
+	cw_bat->sub_curr_hist_idx = 0;
+	cw_bat->sub_curr_hist_cnt = 0;
+	memset(cw_bat->sub_curr_hist, 0, sizeof(cw_bat->sub_curr_hist));
+}
+
+/* Caller must hold @cw_bat->sub_curr_hist_lock. */
+static void cw2217_sub_curr_filter_push(struct cw_battery *cw_bat, int raw_ma)
+{
+	lockdep_assert_held(&cw_bat->sub_curr_hist_lock);
+
+	cw_bat->sub_curr_hist[cw_bat->sub_curr_hist_idx] = raw_ma;
+	cw_bat->sub_curr_hist_idx =
+		(cw_bat->sub_curr_hist_idx + 1) % CW2217_SUB_CURR_HIST_LEN;
+	if (cw_bat->sub_curr_hist_cnt < CW2217_SUB_CURR_HIST_LEN)
+		cw_bat->sub_curr_hist_cnt++;
+}
+
+/* Caller must hold @cw_bat->sub_curr_hist_lock. */
+static int cw2217_sub_curr_filter_avg(struct cw_battery *cw_bat)
+{
+	int i, sum, cnt, pos;
+
+	lockdep_assert_held(&cw_bat->sub_curr_hist_lock);
+
+	cnt = cw_bat->sub_curr_hist_cnt;
+	if (cnt <= 0)
+		return 0;
+
+	sum = 0;
+	for (i = 0; i < cnt; i++) {
+		if (cnt < CW2217_SUB_CURR_HIST_LEN)
+			pos = i;
+		else
+			pos = (cw_bat->sub_curr_hist_idx + i) % CW2217_SUB_CURR_HIST_LEN;
+		sum += cw_bat->sub_curr_hist[pos];
+	}
+
+	return sum / cnt;
+}
+
+static bool cw2217_is_i2c_bus_error(int rc)
+{
+	if (rc >= 0)
+		return false;
+	if (rc == -EAGAIN || rc == -EBUSY)
+		return false;
+	return true;
+}
+
+
+static int cw2217_branch_read_current(struct cw_battery *cw_bat, int *raw_ma)
+{
+	int ret;
+
+	if (!cw_bat || !raw_ma)
+		return -EINVAL;
+
+	ret = cw_get_current(cw_bat);
+	if (ret >= NUM_0) {
+		cw_bat->branch_i2c_fail_streak = 0;
+		*raw_ma = -(int)cw_bat->cw_current;
+		return NUM_0;
+	}
+	if (!cw2217_is_i2c_bus_error(ret))
+		return ret;
+
+	/* Recovery runs once per fault episode; re-arm on good read, bringup ok, or SET_HW_SLEEP(active). */
+	if (cw_bat->branch_i2c_fail_streak >= CW2217_BRANCH_I2C_FAIL_STREAK_MAX)
+		return ret;
+
+	cw_bat->branch_i2c_fail_streak++;
+	if (cw_bat->branch_i2c_fail_streak >= CW2217_BRANCH_I2C_FAIL_STREAK_MAX &&
+	    cw2217_hw_started(cw_bat)) {
+		chg_err("I2C fail streak %u, force hw_started=false\n",
+			cw_bat->branch_i2c_fail_streak);
+		cw2217_sub_curr_filter_halt(cw_bat);
+		cw2217_hw_started_set(cw_bat, false);
+		cw2217_schedule_hw_bringup_retry(cw_bat);
+	}
+
+	return ret;
+}
+
+static void cw2217_sub_curr_filter_work(struct work_struct *work)
+{
+	struct cw_battery *cw_bat = container_of(to_delayed_work(work),
+						 struct cw_battery,
+						 sub_curr_filter_work);
+	int raw_ma;
+
+	if (cw2217_sub_curr_filter_should_stop(cw_bat, false))
+		return;
+
+	if (cw2217_branch_read_current(cw_bat, &raw_ma) < 0)
+		return;
+
+	if (cw2217_sub_curr_filter_should_stop(cw_bat, false))
+		return;
+
+	mutex_lock(&cw_bat->sub_curr_hist_lock);
+	cw2217_sub_curr_filter_push(cw_bat, raw_ma);
+	chg_debug("sub_curr_filter: raw_in=%d, idx=%d, cnt=%d, hist=[%d,%d,%d], avg=%d\n",
+		  raw_ma, cw_bat->sub_curr_hist_idx, cw_bat->sub_curr_hist_cnt,
+		  cw_bat->sub_curr_hist[0], cw_bat->sub_curr_hist[1],
+		  cw_bat->sub_curr_hist[2], cw2217_sub_curr_filter_avg(cw_bat));
+	mutex_unlock(&cw_bat->sub_curr_hist_lock);
+
+	if (cw2217_sub_curr_filter_should_stop(cw_bat, true))
+		return;
+
+	mod_delayed_work(cw_bat->sub_curr_filter_wq, &cw_bat->sub_curr_filter_work,
+			 msecs_to_jiffies(CW2217_SUB_CURR_FILTER_INTERVAL_MS));
+}
+
+static void cw2217_sub_curr_filter_start(struct cw_battery *cw_bat)
+{
+	if (!cw_bat || !cw_bat->use_as_branch_curr_gauge || !cw2217_hw_started(cw_bat))
+		return;
+	if (atomic_read(&cw_bat->suspended))
+		return;
+
+	/*
+	 * delayed_work must be INIT'd only once (probe). Re-INIT while the item
+	 * is still on a workqueue list sets entry.next=entry (empty list) but
+	 * leaves worklist->prev pointing at it → list_add corruption
+	 * (prev->next should be next, but was prev) on the next mod_delayed_work.
+	 *
+	 * Hold sub_curr_hist_lock across create + mod_delayed_work so destroy
+	 * cannot free wq between unlock and queue. Safe: mod_delayed_work is
+	 * async (unlike cancel_delayed_work_sync). Never hold this lock across
+	 * cancel_delayed_work_sync (see stop/destroy).
+	 */
+	mutex_lock(&cw_bat->sub_curr_hist_lock);
+	if (!cw_bat->sub_curr_filter_wq) {
+		cw_bat->sub_curr_filter_wq =
+			create_singlethread_workqueue("cw2217_branch_curr");
+		if (!cw_bat->sub_curr_filter_wq) {
+			mutex_unlock(&cw_bat->sub_curr_hist_lock);
+			chg_err("create sub_curr_filter_wq fail\n");
+			return;
+		}
+	}
+	cw2217_sub_curr_filter_running_set(cw_bat, true);
+	mod_delayed_work(cw_bat->sub_curr_filter_wq, &cw_bat->sub_curr_filter_work, 0);
+	mutex_unlock(&cw_bat->sub_curr_hist_lock);
+}
+
+static void cw2217_sub_curr_filter_stop(struct cw_battery *cw_bat)
+{
+	if (!cw_bat || !cw_bat->sub_curr_filter_wq)
+		return;
+
+	cw2217_sub_curr_filter_running_set(cw_bat, false);
+	cancel_delayed_work_sync(&cw_bat->sub_curr_filter_work);
+	mutex_lock(&cw_bat->sub_curr_hist_lock);
+	cw2217_sub_curr_filter_reset(cw_bat);
+	mutex_unlock(&cw_bat->sub_curr_hist_lock);
+}
+
+/*
+ * Stop branch current filter and clear sliding-window history.
+ * Uses cancel_delayed_work() (not sync): may be called from sub_curr_filter_work
+ * via branch_read_current; sync cancel would deadlock on the running work item.
+ * Caller must NOT hold @cw_bat->sub_curr_hist_lock (halt acquires it internally).
+ * Non-sync cancel: filter work may still run until branch_read_current returns;
+ * it re-checks running/hw_started and exits before the next hist_lock push.
+ * Do not touch sub_curr_hist_lock after halt from outside filter work (no caller today).
+ * sub_curr_filter_running / hw_started guards prevent push after halt returns.
+ */
+static void cw2217_sub_curr_filter_halt(struct cw_battery *cw_bat)
+{
+	if (!cw_bat || !cw_bat->sub_curr_filter_wq)
+		return;
+
+	cw2217_sub_curr_filter_running_set(cw_bat, false);
+	cancel_delayed_work(&cw_bat->sub_curr_filter_work);
+	mutex_lock(&cw_bat->sub_curr_hist_lock);
+	cw2217_sub_curr_filter_reset(cw_bat);
+	mutex_unlock(&cw_bat->sub_curr_hist_lock);
+}
+
+static void cw2217_sub_curr_filter_destroy(struct cw_battery *cw_bat)
+{
+	if (!cw_bat)
+		return;
+
+	cw2217_sub_curr_filter_stop(cw_bat);
+	mutex_lock(&cw_bat->sub_curr_hist_lock);
+	if (cw_bat->sub_curr_filter_wq) {
+		destroy_workqueue(cw_bat->sub_curr_filter_wq);
+		cw_bat->sub_curr_filter_wq = NULL;
+	}
+	mutex_unlock(&cw_bat->sub_curr_hist_lock);
+}
+
+static int cw2217_sub_batt_curr_preflight(struct oplus_chg_ic_dev *ic_dev,
+					  int *curr_ma,
+					  struct cw_battery **cw_bat)
+{
+	struct cw_battery *bat;
+
+	if (!curr_ma) {
+		chg_err("curr_ma is NULL\n");
+		return -EINVAL;
+	}
+	*curr_ma = 0;
+
+	if (!ic_dev) {
+		chg_err("ic_dev is NULL\n");
+		return -EINVAL;
+	}
+
+	bat = g_cw_bat;
+	if (!bat || !bat->client) {
+		chg_err("driver not ready\n");
+		return -ENODEV;
+	}
+
+	if (atomic_read(&bat->suspended)) {
+		chg_err("driver suspended\n");
+		return -EBUSY;
+	}
+
+	if (!cw2217_hw_started(bat)) {
+		chg_err("branch curr gauge hw not ready\n");
+		return -EAGAIN;
+	}
+
+	if (!ic_dev->online) {
+		chg_err("ic_dev offline\n");
+		return -ENODEV;
+	}
+
+	if (!bat->probe_sw_done) {
+		chg_err("probe not done\n");
+		return -ENODEV;
+	}
+
+	*cw_bat = bat;
+	return 0;
+}
+
+
+/* parallel_total_branch: same sample as GET_BATT_CURR; separate IC func for DTS func_group */
+static int oplus_cw2217b_get_sub_batt_curr(struct oplus_chg_ic_dev *ic_dev,
+						  int *curr_ma)
+{
+	struct cw_battery *cw_bat;
+	int ret;
+	int raw_ma;
+
+	ret = cw2217_sub_batt_curr_preflight(ic_dev, curr_ma, &cw_bat);
+	if (ret)
+		return ret;
+
+	ret = cw2217_branch_read_current(cw_bat, &raw_ma);
+	if (ret < NUM_0)
+		return ret;
+
+	mutex_lock(&cw_bat->sub_curr_hist_lock);
+	if (cw_bat->sub_curr_hist_cnt > 0)
+		*curr_ma = cw2217_sub_curr_filter_avg(cw_bat);
+	else
+		*curr_ma = raw_ma;
+	mutex_unlock(&cw_bat->sub_curr_hist_lock);
+
+	return 0;
+}
+
 static void *oplus_chg_get_func(
 			struct oplus_chg_ic_dev *ic_dev, enum oplus_chg_ic_func func_id)
 {
@@ -1657,8 +2105,11 @@ static void *oplus_chg_get_func(
 
 	if (!ic_dev->online && (func_id != OPLUS_IC_FUNC_INIT) &&
 	    (func_id != OPLUS_IC_FUNC_EXIT)) {
-		chg_err("%s is offline\n", ic_dev->name);
-		return NULL;
+		if (!(g_cw_bat && g_cw_bat->use_as_branch_curr_gauge &&
+		      cw2217_branch_offline_func_allowed(func_id))) {
+			chg_err("%s is offline\n", ic_dev->name);
+			return NULL;
+		}
 	}
 
 	switch (func_id) {
@@ -1774,6 +2225,15 @@ static void *oplus_chg_get_func(
 		func = OPLUS_CHG_IC_FUNC_CHECK(OPLUS_IC_FUNC_GAUGE_GET_SUBBOARD_TEMP,
 			oplus_cw2217_get_subboard_temp);
 		break;
+	case OPLUS_IC_FUNC_GAUGE_SET_HW_SLEEP:
+		func = OPLUS_CHG_IC_FUNC_CHECK(OPLUS_IC_FUNC_GAUGE_SET_HW_SLEEP,
+					       oplus_cw2217b_set_hw_sleep);
+		break;
+	case OPLUS_IC_FUNC_GAUGE_GET_SUB_BATT_CURR:
+		func = OPLUS_CHG_IC_FUNC_CHECK(
+			OPLUS_IC_FUNC_GAUGE_GET_SUB_BATT_CURR,
+			oplus_cw2217b_get_sub_batt_curr);
+		break;
 	default:
 		chg_err("this func(=%d) is not supported\n", func_id);
 		func = NULL;
@@ -1849,38 +2309,200 @@ static int gauge_ic_cfg_register(struct i2c_client *client, struct cw_battery *c
 	return ret;
 }
 
-static int cw2217_device_init(struct cw_battery *cw_bat)
+static int cw2217_hw_init_with_retry(struct cw_battery *cw_bat)
 {
-	int ret = NUM_0, loop = NUM_0;
+	int ret, loop = NUM_0;
 
-	ret = cw2217_parse_dt(cw_bat);
-	if (ret) {
-		chg_err("%s : cw2217_parse_dt fail!\n", __func__);
-		return ret;
-	}
-
-	INIT_DELAYED_WORK(&cw_bat->cw_track_update_work, oplus_cw2217b_track_update_work);
 	ret = cw_init(cw_bat);
 	while ((loop++ < CW_RETRY_COUNT) && (ret != 0)) {
+		if (atomic_read(&cw_bat->suspended)) {
+			cw_bat->hw_bringup_in_progress = false;
+			return -EBUSY;
+		}
 		msleep(CW_SLEEP_200MS);
+		if (atomic_read(&cw_bat->suspended)) {
+			cw_bat->hw_bringup_in_progress = false;
+			return -EBUSY;
+		}
 		ret = cw_init(cw_bat);
 	}
 	if (ret) {
-		chg_err("%s : cw2217 init fail!\n", __func__);
-		return -EPROBE_DEFER;
+		chg_err("%s: cw_init fail ret=%d\n", __func__, ret);
+		cw_bat->hw_bringup_in_progress = false;
+		return ret;
+	}
+	return NUM_0;
+}
+
+static int cw2217_try_hw_start_post_init(struct cw_battery *cw_bat)
+{
+	if (cw_bat->use_as_branch_curr_gauge)
+		return NUM_0;
+
+	cw_bat->cwfg_workqueue = create_singlethread_workqueue("cwfg_gauge");
+	if (!cw_bat->cwfg_workqueue) {
+		chg_err("%s: create workqueue fail\n", __func__);
+		cw2217_hw_started_set(cw_bat, false);
+		return -ENOMEM;
+	}
+	INIT_DELAYED_WORK(&cw_bat->battery_delay_work, cw_bat_work);
+	queue_delayed_work(cw_bat->cwfg_workqueue, &cw_bat->battery_delay_work,
+			   msecs_to_jiffies(QUEUE_START_WORK_TIME));
+	return NUM_0;
+}
+
+static int cw2217_try_hw_start(struct cw_battery *cw_bat)
+{
+	int ret;
+
+	if (cw2217_hw_started(cw_bat)) {
+		cw_bat->hw_bringup_in_progress = false;
+		return NUM_0;
+	}
+
+	if (atomic_read(&cw_bat->suspended)) {
+		cw_bat->hw_bringup_in_progress = false;
+		return -EBUSY;
+	}
+
+	cw_bat->hw_bringup_in_progress = true;
+
+	ret = cw2217_hw_init_with_retry(cw_bat);
+	if (ret)
+		return ret;
+
+	if (atomic_read(&cw_bat->suspended)) {
+		cw_bat->hw_bringup_in_progress = false;
+		return -EBUSY;
 	}
 
 	ret = cw_init_data(cw_bat);
 	if (ret) {
-		chg_err("%s : cw2217 init data fail!\n", __func__);
-		return -EPROBE_DEFER;
+		chg_err("%s: cw_init_data fail ret=%d\n", __func__, ret);
+		cw_bat->hw_bringup_in_progress = false;
+		return ret;
 	}
 
-	cw_bat->cwfg_workqueue = create_singlethread_workqueue("cwfg_gauge");
-	INIT_DELAYED_WORK(&cw_bat->battery_delay_work, cw_bat_work);
-	queue_delayed_work(cw_bat->cwfg_workqueue, &cw_bat->battery_delay_work , msecs_to_jiffies(QUEUE_START_WORK_TIME));
+	cw2217_hw_started_set(cw_bat, true);
+	cw_bat->hw_bringup_in_progress = false;
 
-	return ret;
+	return cw2217_try_hw_start_post_init(cw_bat);
+}
+
+static void cw2217_stop_fg_workqueue(struct cw_battery *cw_bat)
+{
+	if (!cw_bat || !cw_bat->cwfg_workqueue)
+		return;
+
+	cancel_delayed_work_sync(&cw_bat->battery_delay_work);
+	destroy_workqueue(cw_bat->cwfg_workqueue);
+	cw_bat->cwfg_workqueue = NULL;
+	cw2217_hw_started_set(cw_bat, false);
+}
+
+static void cw2217_probe_abort(struct cw_battery *cw_bat)
+{
+	cw2217_sub_curr_filter_destroy(cw_bat);
+	cw2217_stop_fg_workqueue(cw_bat);
+	if (g_cw_bat == cw_bat)
+		g_cw_bat = NULL;
+}
+
+static void cw2217_probe_finish_sw(struct cw_battery *cw_bat)
+{
+	int ret;
+
+	if (!cw_bat || !cw_bat->ic_dev || cw_bat->probe_sw_done)
+		return;
+
+	if (!cw_bat->sw_init_done) {
+		oplus_cw2217b_track_init(cw_bat);
+		oplus_cw2217b_init(cw_bat->ic_dev);
+		cw_bat->sw_init_done = true;
+	}
+
+	/*
+	 * Branch shunt curr gauge only needs on-demand GET_SUB_BATT_CURR / SET_HW_SLEEP;
+	 * skip optional debug sysfs (rfg). Main pack FG keeps sysfs as part of SW probe.
+	 */
+	if (cw_bat->use_as_branch_curr_gauge) {
+		cw_bat->probe_sw_done = true;
+		return;
+	}
+
+	if (!cw_bat->sysfs_group_created) {
+		ret = sysfs_create_group(&cw_bat->dev->kobj, &cw2217_attr_group);
+		if (ret) {
+			chg_err("sysfs_create_group failed, ret=%d\n", ret);
+			return;
+		}
+		cw_bat->sysfs_group_created = true;
+	}
+
+	cw_bat->probe_sw_done = true;
+}
+
+
+static bool cw2217_branch_offline_func_allowed(enum oplus_chg_ic_func func_id)
+{
+	return func_id == OPLUS_IC_FUNC_GAUGE_SET_HW_SLEEP ||
+	       func_id == OPLUS_IC_FUNC_GAUGE_GET_SUB_BATT_CURR;
+}
+
+static void cw2217_branch_bringup_complete(struct cw_battery *cw_bat)
+{
+	if (!cw_bat || !cw_bat->ic_dev || !cw2217_hw_started(cw_bat))
+		return;
+
+	cw_bat->hw_bringup_retry_cnt = 0;
+	cw_bat->branch_i2c_fail_streak = 0;
+	cw2217_probe_finish_sw(cw_bat);
+	if (!cw_bat->ic_dev->online)
+		oplus_cw2217b_init(cw_bat->ic_dev);
+}
+
+static void cw2217_schedule_hw_bringup_retry(struct cw_battery *cw_bat)
+{
+	if (!cw_bat || !cw_bat->use_as_branch_curr_gauge || cw2217_hw_started(cw_bat) ||
+	    atomic_read(&cw_bat->suspended) ||
+	    cw_bat->hw_bringup_retry_cnt >= CW2217_HW_BRINGUP_RETRY_MAX)
+		return;
+
+	/* Do not reschedule while retry work is already queued (avoids deferring forever). */
+	if (delayed_work_pending(&cw_bat->hw_bringup_retry_work))
+		return;
+
+	schedule_delayed_work(&cw_bat->hw_bringup_retry_work,
+			      msecs_to_jiffies(CW2217_HW_BRINGUP_RETRY_MS));
+}
+
+static void cw2217_hw_bringup_retry_work(struct work_struct *work)
+{
+	struct cw_battery *cw_bat = container_of(to_delayed_work(work),
+						 struct cw_battery,
+						 hw_bringup_retry_work);
+	int ret;
+
+	if (cw2217_hw_started(cw_bat) || atomic_read(&cw_bat->suspended))
+		return;
+
+	ret = cw2217_try_hw_start(cw_bat);
+	if (ret == -EBUSY)
+		return;
+	if (!ret) {
+		cw2217_branch_bringup_complete(cw_bat);
+		chg_err("cw2217 hw bringup ok (deferred)\n");
+		return;
+	}
+
+	cw_bat->hw_bringup_retry_cnt++;
+	if (cw_bat->hw_bringup_retry_cnt >= CW2217_HW_BRINGUP_RETRY_MAX) {
+		chg_err("cw2217 hw bringup gave up after %u retries\n",
+			CW2217_HW_BRINGUP_RETRY_MAX);
+		return;
+	}
+
+	cw2217_schedule_hw_bringup_retry(cw_bat);
 }
 
 static int oplus_v2_ntc_switch2_gpio_init(struct cw_battery *cw_bat)
@@ -1922,6 +2544,100 @@ err:
 	return 0;
 }
 
+static int cw2217_probe_prepare(struct i2c_client *client, struct cw_battery **out)
+{
+	struct cw_battery *cw_bat;
+	int ret;
+
+	cw_bat = devm_kzalloc(&client->dev, sizeof(*cw_bat), GFP_KERNEL);
+	if (!cw_bat) {
+		chg_err("%s : cw_bat create fail!\n", __func__);
+		return -ENOMEM;
+	}
+
+	cw_bat->dev = &client->dev;
+	i2c_set_clientdata(client, cw_bat);
+	cw_bat->client = client;
+	atomic_set(&cw_bat->suspended, 0);
+	mutex_init(&cw_bat->sub_curr_hist_lock);
+	g_cw_bat = cw_bat;
+
+	oplus_v2_ntc_switch2_gpio_init(cw_bat);
+
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_CHG_DEBUG_KIT)
+	cw_bat->regmap = devm_regmap_init_i2c(client, &cw2217b_regmap_config);
+	if (!cw_bat->regmap) {
+		chg_err("%s: regmap init fail\n", __func__);
+		cw2217_probe_abort(cw_bat);
+		return -ENODEV;
+	}
+#endif /* CONFIG_OPLUS_FEATURE_CHG_DEBUG_KIT */
+
+	ret = cw2217_parse_dt(cw_bat);
+	if (ret) {
+		chg_err("%s : cw2217_parse_dt fail!\n", __func__);
+		cw2217_probe_abort(cw_bat);
+		return ret;
+	}
+
+	INIT_DELAYED_WORK(&cw_bat->cw_track_update_work, oplus_cw2217b_track_update_work);
+	INIT_DELAYED_WORK(&cw_bat->hw_bringup_retry_work, cw2217_hw_bringup_retry_work);
+	INIT_DELAYED_WORK(&cw_bat->sub_curr_filter_work, cw2217_sub_curr_filter_work);
+
+	*out = cw_bat;
+	return 0;
+}
+
+/* Non-branch gauge must finish hw start before gauge_ic_cfg_register. */
+static int cw2217_probe_early_hw(struct cw_battery *cw_bat)
+{
+	int ret;
+
+	if (cw_bat->use_as_branch_curr_gauge)
+		return 0;
+
+	ret = cw2217_try_hw_start(cw_bat);
+	if (ret) {
+		chg_err("%s: hw start fail, probe defer ret=%d\n", __func__, ret);
+		cw2217_probe_abort(cw_bat);
+		return -EPROBE_DEFER;
+	}
+	return 0;
+}
+
+static void cw2217_probe_bind_pfuncs(void)
+{
+#ifndef CONFIG_OPLUS_CHARGER_MTK
+	oplus_get_gauge_chip_is_null_pfunc(&oplus_gauge_check_chip_is_null);
+	oplus_vooc_get_fastchg_started_pfunc(&oplus_vooc_get_fastchg_started);
+	oplus_vooc_get_fastchg_ing_pfunc(&oplus_vooc_get_fastchg_ing);
+#endif
+}
+
+static void cw2217_probe_finish_role(struct cw_battery *cw_bat)
+{
+	int ret;
+
+	if (!cw_bat->use_as_branch_curr_gauge) {
+		cw2217_probe_finish_sw(cw_bat);
+		chg_err("cw2217 driver probe success!\n");
+		return;
+	}
+
+	ret = cw2217_try_hw_start(cw_bat);
+	if (ret == -EBUSY)
+		/* resume path will schedule hw_bringup_retry_work */
+		return;
+	if (ret) {
+		chg_err("%s: branch gauge hw start deferred, ret=%d\n", __func__, ret);
+		cw_bat->hw_bringup_retry_cnt = 0;
+		cw2217_schedule_hw_bringup_retry(cw_bat);
+		return;
+	}
+
+	cw2217_branch_bringup_complete(cw_bat);
+	chg_err("cw2217 branch gauge probe success!\n");
+}
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0))
 static int cw2217_probe(struct i2c_client *client)
@@ -1931,63 +2647,32 @@ static int cw2217_probe(struct i2c_client *client, const struct i2c_device_id *i
 {
 	int ret;
 	struct cw_battery *cw_bat;
+	const char *hw_state;
 
 	chg_err("%s start\n", __func__);
 
-	cw_bat = devm_kzalloc(&client->dev, sizeof(*cw_bat), GFP_KERNEL);
-	if (!cw_bat) {
-		chg_err("%s : cw_bat create fail!\n", __func__);
-		return -ENOMEM;
-	}
-	cw_bat->dev = &client->dev;
-	i2c_set_clientdata(client, cw_bat);
-	cw_bat->client = client;
-        g_cw_bat = cw_bat;
+	ret = cw2217_probe_prepare(client, &cw_bat);
+	if (ret)
+		return ret;
 
-	oplus_v2_ntc_switch2_gpio_init(cw_bat);
-
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_CHG_DEBUG_KIT)
-	cw_bat->regmap = devm_regmap_init_i2c(client, &cw2217b_regmap_config);
-	if (!cw_bat->regmap) {
-		ret = -ENODEV;
-		goto regmap_init_err;
-	}
-#endif /* CONFIG_OPLUS_FEATURE_CHG_DEBUG_KIT */
-
-	ret = cw2217_device_init(cw_bat);
-	if (ret) {
-		chg_err("%s : cw2217_device_init fail! ret = %d\n", __func__, ret);
-		goto error;
-	}
-        chg_err("cw2217 driver probe success!\n");
+	ret = cw2217_probe_early_hw(cw_bat);
+	if (ret)
+		return ret;
 
 	ret = gauge_ic_cfg_register(client, cw_bat);
-	if (ret < 0)
-		goto error;
-
-#ifndef CONFIG_OPLUS_CHARGER_MTK
-	oplus_get_gauge_chip_is_null_pfunc(&oplus_gauge_check_chip_is_null);
-	oplus_vooc_get_fastchg_started_pfunc(&oplus_vooc_get_fastchg_started);
-	oplus_vooc_get_fastchg_ing_pfunc(&oplus_vooc_get_fastchg_ing);
-#endif
-
-        ret = sysfs_create_group(&cw_bat->dev->kobj, &cw2217_attr_group);
-        oplus_cw2217b_track_init(cw_bat);
-        oplus_cw2217b_init(cw_bat->ic_dev);
-	chg_err("%s end\n", __func__);
-	return NUM_0;
-
-error:
-	cancel_delayed_work_sync(&cw_bat->cw_track_update_work);
-	if (cw_bat->cwfg_workqueue) {
-		cancel_delayed_work_sync(&cw_bat->battery_delay_work);
-		destroy_workqueue(cw_bat->cwfg_workqueue);
+	if (ret < 0) {
+		chg_err("%s: gauge_ic_cfg_register fail, ret=%d\n", __func__, ret);
+		cw2217_probe_abort(cw_bat);
+		return ret;
 	}
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_CHG_DEBUG_KIT)
-regmap_init_err:
-#endif
-	devm_kfree(&client->dev, cw_bat);
-	return ret;
+
+	cw2217_probe_bind_pfuncs();
+	cw2217_probe_finish_role(cw_bat);
+
+	hw_state = cw_bat->probe_sw_done ? "ok" : "deferred";
+	chg_err("%s end (branch_curr=%d, hw %s)\n", __func__,
+		cw_bat->use_as_branch_curr_gauge, hw_state);
+	return NUM_0;
 }
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
@@ -1999,6 +2684,21 @@ static int cw2217_remove(struct i2c_client *client)
 	struct cw_battery *cw_bat = i2c_get_clientdata(client);
 
 	chg_err("\n");
+	if (!cw_bat) {
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0))
+		return NUM_0;
+#else
+		return;
+#endif
+	}
+	cancel_delayed_work_sync(&cw_bat->hw_bringup_retry_work);
+	cancel_delayed_work_sync(&cw_bat->cw_track_update_work);
+	cw2217_sub_curr_filter_destroy(cw_bat);
+	cw2217_stop_fg_workqueue(cw_bat);
+	if (cw_bat->sysfs_group_created) {
+		sysfs_remove_group(&cw_bat->dev->kobj, &cw2217_attr_group);
+		cw_bat->sysfs_group_created = false;
+	}
 	if (!IS_ERR_OR_NULL(cw_bat->sub_board_temp_chan))
 		iio_channel_release(cw_bat->sub_board_temp_chan);
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0))
@@ -2012,7 +2712,15 @@ static int cw_bat_suspend(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct cw_battery *cw_bat = i2c_get_clientdata(client);
 
-	cancel_delayed_work(&cw_bat->battery_delay_work);
+	if (!cw_bat)
+		return NUM_0;
+
+	cancel_delayed_work_sync(&cw_bat->hw_bringup_retry_work);
+	cancel_delayed_work_sync(&cw_bat->cw_track_update_work);
+	cw2217_sub_curr_filter_stop(cw_bat);
+	atomic_set(&cw_bat->suspended, 1);
+	if (cw_bat->cwfg_workqueue)
+		cancel_delayed_work_sync(&cw_bat->battery_delay_work);
 	return NUM_0;
 }
 
@@ -2021,8 +2729,22 @@ static int cw_bat_resume(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct cw_battery *cw_bat = i2c_get_clientdata(client);
 
-	queue_delayed_work(cw_bat->cwfg_workqueue, &cw_bat->battery_delay_work, msecs_to_jiffies(20));
-        oplus_chg_ic_virq_trigger(cw_bat->ic_dev, OPLUS_IC_VIRQ_RESUME);
+	if (!cw_bat)
+		return NUM_0;
+
+	if (!cw2217_hw_started(cw_bat) && cw_bat->use_as_branch_curr_gauge) {
+		atomic_set(&cw_bat->suspended, 0);
+		cw_bat->hw_bringup_retry_cnt = 0;
+		cw2217_schedule_hw_bringup_retry(cw_bat);
+	} else {
+		atomic_set(&cw_bat->suspended, 0);
+		if (cw_bat->cwfg_workqueue && !cw_bat->use_as_branch_curr_gauge)
+			queue_delayed_work(cw_bat->cwfg_workqueue,
+					   &cw_bat->battery_delay_work,
+					   msecs_to_jiffies(20));
+	}
+	if (cw_bat->ic_dev)
+		oplus_chg_ic_virq_trigger(cw_bat->ic_dev, OPLUS_IC_VIRQ_RESUME);
 	return NUM_0;
 }
 

@@ -14,3 +14,5 @@ oplus_locking_strategy-y += sysfs.o
 oplus_locking_strategy-y += kern_lock_stat.o
 #oplus_locking_strategy-$(CONFIG_OPLUS_LOCKING_MONITOR) += kern_lock_stat.o
 oplus_locking_strategy-y += stat_rnr_mem.o
+oplus_locking_strategy-y += oplus_lock_boost.o
+oplus_locking_strategy-y += shared_mem_channel.o

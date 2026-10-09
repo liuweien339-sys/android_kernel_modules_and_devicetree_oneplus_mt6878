@@ -17,6 +17,13 @@
 #define RWSEM_WRITER_LOCKED	(1UL << 0)
 #define RWSEM_WRITER_MASK	RWSEM_WRITER_LOCKED
 
+/*
+ * Note:
+ * The following macros must be the same as in kernel/locking/rwsem.c
+ */
+#define RWSEM_READER_SHIFT	8
+#define RWSEM_READER_BIAS	(1UL << RWSEM_READER_SHIFT)
+#define RWSEM_READER_MASK	(~(RWSEM_READER_BIAS - 1))
 #define RWSEM_FLAG_WAITERS	(1UL << 1)
 #define RWSEM_FLAG_HANDOFF	(1UL << 2)
 

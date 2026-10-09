@@ -29,7 +29,7 @@
 #include "mtk_heap_priv.h"
 #include "mtk_page_pool.h"
 
-#if IS_ENABLED(CONFIG_MTK_IOMMU_DEBUG)
+#if IS_ENABLED(1)
 
 #define MONITOR_MAX_LOG_COUNT 8192  //256kb
 
@@ -44,6 +44,7 @@ enum {
 	DMABUF_LOG_RECYCLE,
 	DMABUF_LOG_SHRINK,
 	DMABUF_LOG_POOL_SIZE,
+	MONITOR_CMD_INT_VALUE,
 	DMABUF_LOG_NUM,
 };
 
@@ -130,6 +131,18 @@ struct monitor_global_t {
 	unsigned int log_prefill;
 	unsigned int log_recycle;
 	unsigned int log_shrink;
+
+	/* boost freq */
+	unsigned int boost_enable;
+	unsigned int boost_size_min;
+	unsigned int boost_size_max;
+	unsigned int boost_frag_ratio;
+	unsigned int boost_sched_min;
+	unsigned int boost_sched_max;
+	unsigned int boost_lock_cores_enable;
+	unsigned int timeout_record_enable;
+	atomic64_t sync_timeout_cnt_boost;
+	atomic64_t sync_timeout_cnt;
 };
 static struct monitor_global_t monitor_globals;
 
@@ -182,6 +195,8 @@ static struct dump_heap_info dump_heap_list[] = {
 };
 #define _DUMP_HEAP_CNT_  (ARRAY_SIZE(dump_heap_list))
 
+#define BOOST_FREQ_CMD_COUNT	(8)
+
 static int cmd_input_tmp;
 static const struct dma_monitor_dbg monitor_helper[] = {
 	{"log_alloc_time:", &monitor_globals.log_alloc_time, MONITOR_CMD_NULL},
@@ -203,6 +218,15 @@ static const struct dma_monitor_dbg monitor_helper[] = {
 	{"refill_high_water0:", &cmd_input_tmp, MONITOR_CMD_REFILL_HIGH},
 	{"clear_log:", &cmd_input_tmp, MONITOR_CMD_CLEAR_LOG},
 	{"mtk_mm_prefill:", &cmd_input_tmp, MONITOR_CMD_MTKMM_PREFILL},
+
+	{"boost_enable:", &monitor_globals.boost_enable, MONITOR_CMD_INT_VALUE},
+	{"boost_size_min:", &monitor_globals.boost_size_min, MONITOR_CMD_INT_VALUE},
+	{"boost_size_max:", &monitor_globals.boost_size_max, MONITOR_CMD_INT_VALUE},
+	{"boost_frag_ratio:", &monitor_globals.boost_frag_ratio, MONITOR_CMD_INT_VALUE},
+	{"boost_sched_min:", &monitor_globals.boost_sched_min, MONITOR_CMD_INT_VALUE},
+	{"boost_sched_max:", &monitor_globals.boost_sched_max, MONITOR_CMD_INT_VALUE},
+	{"boost_lock_cores_enable:", &monitor_globals.boost_lock_cores_enable, MONITOR_CMD_INT_VALUE},
+	{"timeout_record_enable:", &monitor_globals.timeout_record_enable, MONITOR_CMD_INT_VALUE},
 };
 
 void heap_monitor_init(void)
@@ -254,6 +278,28 @@ void heap_monitor_init(void)
 	monitor_globals.dump_pool = 1;
 
 	monitor_globals.enable = 1;
+
+	/* boost freq */
+	monitor_globals.boost_enable = 0;
+	monitor_globals.boost_size_min = (SZ_8M + SZ_2M - SZ_64K);
+	monitor_globals.boost_size_max = (SZ_16M + SZ_4M);
+	monitor_globals.boost_frag_ratio = 65;
+	monitor_globals.boost_sched_min = 300;
+	monitor_globals.boost_sched_max = 1024;
+	monitor_globals.boost_lock_cores_enable = 0;
+	monitor_globals.timeout_record_enable = 0;
+	atomic64_set(&monitor_globals.sync_timeout_cnt_boost, 0);
+	atomic64_set(&monitor_globals.sync_timeout_cnt, 0);
+
+	pr_info("%s: boost=%u, min=%u max=%u frag=%u sched_min=%u sched_max=%u affinity=%u\n",
+		__func__,
+		monitor_globals.boost_enable,
+		monitor_globals.boost_size_min,
+		monitor_globals.boost_size_max,
+		monitor_globals.boost_frag_ratio,
+		monitor_globals.boost_sched_min,
+		monitor_globals.boost_sched_max,
+		monitor_globals.boost_lock_cores_enable);
 }
 EXPORT_SYMBOL_GPL(heap_monitor_init);
 
@@ -276,6 +322,8 @@ void heap_monitor_exit(void)
 	}
 }
 EXPORT_SYMBOL_GPL(heap_monitor_exit);
+
+static void mtk_dmabuf_set_timeout_record_enable(unsigned int timeout_record);
 
 ssize_t heap_monitor_proc_write(struct file *file, const char *buf,
 				       size_t count, loff_t *data)
@@ -325,6 +373,30 @@ ssize_t heap_monitor_proc_write(struct file *file, const char *buf,
 				else if (monitor_helper[i].cmd_type == MONITOR_CMD_MTKMM_PREFILL &&
 					 sscanf(cmdline, "mtk_mm_prefill:%u\n", &vlu) == 1)
 					dma_heap_pool_prefill(vlu * SZ_1M, "mtk_mm");
+				else if (monitor_helper[i].cmd_type == MONITOR_CMD_INT_VALUE &&
+					sscanf(cmdline, "boost_enable:%u\n", &vlu) == 1)
+					monitor_globals.boost_enable = vlu;
+				else if (monitor_helper[i].cmd_type == MONITOR_CMD_INT_VALUE &&
+					sscanf(cmdline, "boost_size_min:%u\n", &vlu) == 1)
+					monitor_globals.boost_size_min = vlu;
+				else if (monitor_helper[i].cmd_type == MONITOR_CMD_INT_VALUE &&
+					sscanf(cmdline, "boost_size_max:%u\n", &vlu) == 1)
+					monitor_globals.boost_size_max = vlu;
+				else if (monitor_helper[i].cmd_type == MONITOR_CMD_INT_VALUE &&
+					sscanf(cmdline, "boost_frag_ratio:%u\n", &vlu) == 1)
+					monitor_globals.boost_frag_ratio = vlu;
+				else if (monitor_helper[i].cmd_type == MONITOR_CMD_INT_VALUE &&
+					sscanf(cmdline, "boost_sched_min:%u\n", &vlu) == 1)
+					monitor_globals.boost_sched_min = vlu;
+				else if (monitor_helper[i].cmd_type == MONITOR_CMD_INT_VALUE &&
+					sscanf(cmdline, "boost_sched_max:%u\n", &vlu) == 1)
+					monitor_globals.boost_sched_max = vlu;
+				else if (monitor_helper[i].cmd_type == MONITOR_CMD_INT_VALUE &&
+					sscanf(cmdline, "boost_lock_cores_enable:%u\n", &vlu) == 1)
+					monitor_globals.boost_lock_cores_enable = vlu;
+				else if (monitor_helper[i].cmd_type == MONITOR_CMD_INT_VALUE &&
+					sscanf(cmdline, "timeout_record_enable:%u\n", &vlu) == 1)
+					mtk_dmabuf_set_timeout_record_enable(vlu);
 				break;
 			}
 
@@ -557,6 +629,22 @@ static void show_memory_info(struct seq_file *s)
 	dmabuf_dump(s, "freehigh(M):%lu\n", P2M(mem_inf.freehigh));
 }
 
+static void dmabuf_boost_freq_show(struct seq_file *s)
+{
+	dmabuf_dump(s, "-------- boost freq --------\n");
+	dmabuf_dump(s, "boost_enable=%u\n", monitor_globals.boost_enable);
+	dmabuf_dump(s, "boost_size_min=%u\n", monitor_globals.boost_size_min);
+	dmabuf_dump(s, "boost_size_max=%u\n", monitor_globals.boost_size_max);
+	dmabuf_dump(s, "boost_frag_ratio=%u\n", monitor_globals.boost_frag_ratio);
+	dmabuf_dump(s, "boost_sched_min=%u\n", monitor_globals.boost_sched_min);
+	dmabuf_dump(s, "boost_sched_max=%u\n", monitor_globals.boost_sched_max);
+	dmabuf_dump(s, "boost_lock_cores_enable=%u\n", monitor_globals.boost_lock_cores_enable);
+	dmabuf_dump(s, "timeout_record_enable=%u\n", monitor_globals.timeout_record_enable);
+	dmabuf_dump(s, "sync_timeout_cnt=%lld\n", atomic64_read(&monitor_globals.sync_timeout_cnt));
+	dmabuf_dump(s, "sync_timeout_cnt_boost=%lld\n",
+		    atomic64_read(&monitor_globals.sync_timeout_cnt_boost));
+}
+
 static void dmabuf_log_show(struct seq_file *s)
 {
 	unsigned int write_pointer, log_count, log_type, i;
@@ -582,13 +670,16 @@ static void dmabuf_log_show(struct seq_file *s)
 
 	if (monitor_globals.dump_help) {
 		dmabuf_dump(s, "debug cmd:\n");
-		for (i = 0; i < ARRAY_SIZE(monitor_helper); i++) {
+		for (i = 0; i < ARRAY_SIZE(monitor_helper) - BOOST_FREQ_CMD_COUNT; i++) {
 			dmabuf_dump(s, "\t|- %s %s\n",
 				    monitor_helper[i].str,
 				    *monitor_helper[i].flag ? "on" : "off");
 		}
 		dmabuf_dump(s, "\n");
 	}
+
+	dmabuf_boost_freq_show(s);
+
 	if (log_count == 0)
 		dmabuf_dump(s, "log is empty\n");
 
@@ -897,6 +988,91 @@ int mtk_register_refill_order_callback(mtk_refill_order_cb cb)
 }
 EXPORT_SYMBOL_GPL(mtk_register_refill_order_callback);
 
+/* boost freq */
+
+static void mtk_dmabuf_sync_timeout_cnt_reset(void)
+{
+	atomic64_set(&monitor_globals.sync_timeout_cnt_boost, 0);
+	atomic64_set(&monitor_globals.sync_timeout_cnt, 0);
+}
+
+static void mtk_dmabuf_set_timeout_record_enable(unsigned int timeout_record)
+{
+	monitor_globals.timeout_record_enable = timeout_record;
+	if (timeout_record == 1)
+		mtk_dmabuf_sync_timeout_cnt_reset();
+}
+
+bool mtk_dmabuf_boost_enable(void)
+{
+	return monitor_globals.boost_enable == 1;
+}
+
+unsigned int mtk_dmabuf_boost_size_min(void)
+{
+	return monitor_globals.boost_size_min;
+}
+
+unsigned int mtk_dmabuf_boost_size_max(void)
+{
+	return monitor_globals.boost_size_max;
+}
+
+unsigned int mtk_dmabuf_boost_frag_ratio(void)
+{
+	return monitor_globals.boost_frag_ratio;
+}
+
+unsigned int mtk_dmabuf_boost_sched_min(void)
+{
+	return monitor_globals.boost_sched_min;
+}
+
+unsigned int mtk_dmabuf_boost_sched_max(void)
+{
+	return monitor_globals.boost_sched_max;
+}
+
+bool mtk_dmabuf_boost_lock_cores_enable(void)
+{
+	return monitor_globals.boost_lock_cores_enable == 1;
+}
+
+bool mtk_dmabuf_sync_timeout_record_enable(void)
+{
+	return monitor_globals.timeout_record_enable == 1;
+}
+
+u64 mtk_dmabuf_get_sync_timeout_cnt_boost(void)
+{
+	return atomic64_read(&monitor_globals.sync_timeout_cnt_boost);
+}
+
+u64 mtk_dmabuf_get_sync_timeout_cnt(void)
+{
+	return atomic64_read(&monitor_globals.sync_timeout_cnt);
+}
+
+void mtk_dmabuf_inc_sync_timeout_cnt_boost(void)
+{
+	if (atomic64_read(&monitor_globals.sync_timeout_cnt_boost) < LONG_MAX) {
+		atomic64_inc(&monitor_globals.sync_timeout_cnt_boost);
+	} else {
+		pr_info("[%s] sync_timeout_cnt_boost reset to 0\n", __func__);
+		atomic64_set(&monitor_globals.sync_timeout_cnt_boost, 0);
+	}
+}
+
+void mtk_dmabuf_inc_sync_timeout_cnt(void)
+{
+	if (atomic64_read(&monitor_globals.sync_timeout_cnt) < LONG_MAX) {
+		atomic64_inc(&monitor_globals.sync_timeout_cnt);
+	} else {
+		pr_info("[%s] sync_timeout_cnt reset to 0\n", __func__);
+		atomic64_set(&monitor_globals.sync_timeout_cnt, 0);
+	}
+}
+
 #else
 void dmabuf_log_alloc_time(struct mtk_dmabuf_page_pool *pool, u64 tm, u64 tm_alloc,
 			   bool success, bool from_pool)
@@ -928,4 +1104,62 @@ void dmabuf_log_pool_size(struct dma_heap *heap)
 void dmabuf_log_prefill(struct dma_heap *heap, u64 tm, int ret, u32 size)
 {
 }
+
+bool mtk_dmabuf_boost_enable(void)
+{
+	return false;
+}
+
+unsigned int mtk_dmabuf_boost_size_min(void)
+{
+	return 0;
+}
+
+unsigned int mtk_dmabuf_boost_size_max(void)
+{
+	return 0;
+}
+
+unsigned int mtk_dmabuf_boost_frag_ratio(void)
+{
+	return 0;
+}
+
+unsigned int mtk_dmabuf_boost_sched_min(void)
+{
+	return 0;
+}
+
+unsigned int mtk_dmabuf_boost_sched_max(void)
+{
+	return 0;
+}
+
+bool mtk_dmabuf_boost_lock_cores_enable(void)
+{
+	return false;
+}
+bool mtk_dmabuf_sync_timeout_record_enable(void)
+{
+	return false;
+}
+
+u64 mtk_dmabuf_get_sync_timeout_cnt_boost(void)
+{
+	return 0;
+}
+
+u64 mtk_dmabuf_get_sync_timeout_cnt(void)
+{
+	return 0;
+}
+
+void mtk_dmabuf_inc_sync_timeout_cnt_boost(void)
+{
+}
+
+void mtk_dmabuf_inc_sync_timeout_cnt(void)
+{
+}
+
 #endif

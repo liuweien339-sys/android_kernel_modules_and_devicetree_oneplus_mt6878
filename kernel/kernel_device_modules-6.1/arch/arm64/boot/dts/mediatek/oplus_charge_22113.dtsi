@@ -395,6 +395,13 @@
 		oplus,ic_type = <OPLUS_CHG_IC_GAUGE>;
 		oplus,ic_index = <0>;
 
+		oplus,bq28z610_afi_buf = /bits/ 8 <
+			/* checksum data_len data+ */
+			0xd8 0x03 0xe8 0x45 0xfa /* SOH_LOAD_RATE 250 */
+			0x61 0x04 0x58 0x46 0x0 0x0 /* ReserveCap-mAh 0 */
+			0x5f 0x04 0x5a 0x46 0x0 0x0 /* ReserveCap-cWh 0 */
+			>;
+
 		zy,afi_data {
 			battery,name = "BLP995";
 			qmax_min = <1800>;
@@ -798,7 +805,7 @@
 		compatible = "oplus,monitor";
 		oplus,topic-update-interval = <60000>;
 
-		track,fast_chg_break_t_thd = <1400>;
+		track,fast_chg_break_t_thd = <2500>;
 		track,general_chg_break_t_thd = <300>;
 		track,voocphy_type = <TRACK_AP_SINGLE_CP_VOOCPHY>;
 		track,wired_max_power = <100000>;
@@ -806,6 +813,7 @@
 
 		track,gauge_status_ctrl;
 		track,external_gauge_num = <1>;
+		track,track_ver = <TRACK_VER_4_0>;
 
 		oplus,chg_into_liquid;
 		oplus,chg_into_liquid_cc_disconnect = <10>;
@@ -1380,6 +1388,7 @@
 		oplus,ic_index = <0>;
 		oplus,vooc-version = <VOOC_VERSION_5_0>;
 
+		oplus_spec,ap_control_allow;
 		oplus_spec,external_gauge_support;
 		oplus_spec,voocphy_bidirect_cp_support;
 		oplus_spec,voocphy_current_default = <91>;

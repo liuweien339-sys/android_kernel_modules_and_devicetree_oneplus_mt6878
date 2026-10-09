@@ -449,6 +449,14 @@ bootargs_ext = "";
 	oplus,blk-mq {
 		kblockd_ux_unbound_enable = "y";
 	};
+	//#ifdef CONFIG_OPLUS_BINDER_STRATEGY
+	oplus_binder_sched {
+		thread_full_boost_task = <1>;
+	};
+	//#endif
+	oplus_sync_ipc {
+		disable = <0xfffffeff>;
+	};
 };
 
 #include <oplus6878_26871/cust.dtsi>

@@ -152,24 +152,41 @@ static bool is_sub_gauge_topic_available(struct oplus_monitor *chip)
 	return !!chip->sub_gauge_topic;
 }
 
-static void oplus_monitor_update_charge_info(struct oplus_monitor *chip)
+/* dual gauge (gauge:0/1) or parallel_total_branch (virtual gauge, split current) */
+static bool oplus_monitor_parallel_main_sub_ready(struct oplus_monitor *chip)
+{
+	if (!chip)
+		return false;
+
+	if (is_main_gauge_topic_available(chip) && is_sub_gauge_topic_available(chip))
+		return true;
+
+	return chip->gauge_topic &&
+	       oplus_gauge_connect_is_parallel_total_branch(chip->gauge_topic);
+}
+
+static void oplus_monitor_update_common_votes(struct oplus_monitor *chip)
 {
 	union mms_msg_data data = { 0 };
 
 	if (is_wired_icl_votable_available(chip))
 		chip->wired_icl_ma = get_effective_result(chip->wired_icl_votable);
-	if (is_wired_charge_suspend_votable_available(chip))
-		chip->wired_suspend = get_effective_result(chip->wired_charge_suspend_votable);
-	if (is_wired_charge_suspend_votable_available(chip))
-		chip->wired_user_suspend = get_client_vote(chip->wired_charge_suspend_votable, USER_VOTER);
+	if (is_wired_charge_suspend_votable_available(chip)) {
+		chip->wired_suspend =
+			get_effective_result(chip->wired_charge_suspend_votable);
+		chip->wired_user_suspend =
+			get_client_vote(chip->wired_charge_suspend_votable, USER_VOTER);
+	}
 	chip->wired_vbus_mv = oplus_wired_get_vbus();
 
 	if (is_wls_icl_votable_available(chip))
 		chip->wls_icl_ma = get_effective_result(chip->wls_icl_votable);
-	if (is_wls_charge_suspend_votable_available(chip))
-		chip->wls_suspend = get_effective_result(chip->wls_charge_suspend_votable);
-	if (is_wls_charge_suspend_votable_available(chip))
-		chip->wls_user_suspend = get_client_vote(chip->wls_charge_suspend_votable, USER_VOTER);
+	if (is_wls_charge_suspend_votable_available(chip)) {
+		chip->wls_suspend =
+			get_effective_result(chip->wls_charge_suspend_votable);
+		chip->wls_user_suspend =
+			get_client_vote(chip->wls_charge_suspend_votable, USER_VOTER);
+	}
 
 	if (is_chg_disable_votable_available(chip))
 		chip->mmi_chg = !get_client_vote(chip->chg_disable_votable, MMI_CHG_VOTER);
@@ -185,63 +202,101 @@ static void oplus_monitor_update_charge_info(struct oplus_monitor *chip)
 
 	chip->normal_cool_down = oplus_smart_chg_get_normal_cool_down();
 	chip->otg_switch_status = oplus_wired_get_otg_switch_status();
+}
 
-	if (chip->wired_online) {
-		if (is_wired_fcc_votable_available(chip))
-			chip->fcc_ma = get_effective_result(chip->wired_fcc_votable);
-		if (is_fv_votable_available(chip))
-			chip->fv_mv = get_effective_result(chip->fv_votable);
-		if (is_wired_charging_disable_votable_available(chip))
-			chip->chg_disable = get_effective_result(chip->wired_charging_disable_votable);
-		if (is_wired_charging_disable_votable_available(chip))
-			chip->chg_user_disable = get_client_vote(chip->wired_charging_disable_votable, USER_VOTER);
-
-		chip->wired_ibus_ma = oplus_wired_get_ibus();
-	} else if (chip->wls_online) {
-		if (is_wls_fcc_votable_available(chip))
-			chip->fcc_ma = get_effective_result(chip->wls_fcc_votable);
-		if (is_fv_votable_available(chip))
-			chip->fv_mv = get_effective_result(chip->fv_votable);
-		if (is_wls_charging_disable_votable_available(chip))
-			chip->chg_disable = get_effective_result(chip->wls_charging_disable_votable);
-		if (is_wls_charging_disable_votable_available(chip))
-			chip->chg_user_disable = get_client_vote(chip->wls_charging_disable_votable, USER_VOTER);
-		if (chip->wls_topic) {
-			oplus_mms_get_item_data(chip->wls_topic, WLS_ITEM_IOUT, &data, true);
-			chip->wls_iout_ma = data.intval;
-			oplus_mms_get_item_data(chip->wls_topic, WLS_ITEM_VOUT, &data, true);
-			chip->wls_vout_mv = data.intval;
-			oplus_mms_get_item_data(chip->wls_topic, WLS_ITEM_WLS_TYPE, &data, true);
-			chip->wls_charge_type = data.intval;
-			if (chip->wls_charge_type)
-				chip->wls_pre_type = chip->wls_charge_type;
-			oplus_mms_get_item_data(chip->wls_topic, WLS_ITEM_MAGCVR, &data, true);
-			chip->wls_magcvr_status = data.intval;
-		}
-	} else {
-		chip->fcc_ma = 0;
-		chip->fv_mv = 0;
-		chip->chg_disable = true;
-		chip->chg_user_disable = true;
-
-		chip->wired_ibus_ma = 0;
-
-		chip->wls_iout_ma = 0;
-		chip->wls_vout_mv = 0;
-		chip->wls_charge_type = 0;
-		chip->wls_magcvr_status = MAGCVR_STATUS_FAR;
+static void oplus_monitor_update_wired_online(struct oplus_monitor *chip)
+{
+	if (is_wired_fcc_votable_available(chip))
+		chip->fcc_ma = get_effective_result(chip->wired_fcc_votable);
+	if (is_fv_votable_available(chip))
+		chip->fv_mv = get_effective_result(chip->fv_votable);
+	if (is_wired_charging_disable_votable_available(chip)) {
+		chip->chg_disable =
+			get_effective_result(chip->wired_charging_disable_votable);
+		chip->chg_user_disable =
+			get_client_vote(chip->wired_charging_disable_votable, USER_VOTER);
 	}
-	if (is_main_gauge_topic_available(chip)) {
-		oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_VOL_MAX, &data, false);
-		chip->main_vbat = data.intval;
-		chip->vbat_mv = data.intval;
-		oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_CURR, &data, false);
-		chip->main_ibat = data.intval;
-		oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_TEMP, &data, false);
-		chip->main_temp = data.intval;
-		oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_SOC, &data, false);
-		chip->main_soc = data.intval;
+
+	chip->wired_ibus_ma = oplus_wired_get_ibus();
+}
+
+static void oplus_monitor_update_wls_online(struct oplus_monitor *chip)
+{
+	union mms_msg_data data = { 0 };
+
+	if (is_wls_fcc_votable_available(chip))
+		chip->fcc_ma = get_effective_result(chip->wls_fcc_votable);
+	if (is_fv_votable_available(chip))
+		chip->fv_mv = get_effective_result(chip->fv_votable);
+	if (is_wls_charging_disable_votable_available(chip)) {
+		chip->chg_disable =
+			get_effective_result(chip->wls_charging_disable_votable);
+		chip->chg_user_disable =
+			get_client_vote(chip->wls_charging_disable_votable, USER_VOTER);
 	}
+	if (!chip->wls_topic)
+		return;
+
+	oplus_mms_get_item_data(chip->wls_topic, WLS_ITEM_IOUT, &data, true);
+	chip->wls_iout_ma = data.intval;
+	oplus_mms_get_item_data(chip->wls_topic, WLS_ITEM_VOUT, &data, true);
+	chip->wls_vout_mv = data.intval;
+	oplus_mms_get_item_data(chip->wls_topic, WLS_ITEM_WLS_TYPE, &data, true);
+	chip->wls_charge_type = data.intval;
+	if (chip->wls_charge_type)
+		chip->wls_pre_type = chip->wls_charge_type;
+	oplus_mms_get_item_data(chip->wls_topic, WLS_ITEM_MAGCVR, &data, true);
+	chip->wls_magcvr_status = data.intval;
+}
+
+static void oplus_monitor_clear_offline_charge(struct oplus_monitor *chip)
+{
+	chip->fcc_ma = 0;
+	chip->fv_mv = 0;
+	chip->chg_disable = true;
+	chip->chg_user_disable = true;
+
+	chip->wired_ibus_ma = 0;
+
+	chip->wls_iout_ma = 0;
+	chip->wls_vout_mv = 0;
+	chip->wls_charge_type = 0;
+	chip->wls_magcvr_status = MAGCVR_STATUS_FAR;
+}
+
+static void oplus_monitor_update_path_online(struct oplus_monitor *chip)
+{
+	if (chip->wired_online)
+		oplus_monitor_update_wired_online(chip);
+	else if (chip->wls_online)
+		oplus_monitor_update_wls_online(chip);
+	else
+		oplus_monitor_clear_offline_charge(chip);
+}
+
+static void oplus_monitor_update_main_gauge(struct oplus_monitor *chip)
+{
+	union mms_msg_data data = { 0 };
+
+	if (!is_main_gauge_topic_available(chip))
+		return;
+
+	oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_VOL_MAX, &data, false);
+	chip->main_vbat = data.intval;
+	chip->vbat_mv = data.intval;
+	oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_CURR, &data, false);
+	chip->main_ibat = data.intval;
+	oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_TEMP, &data, false);
+	chip->main_temp = data.intval;
+	oplus_mms_get_item_data(chip->main_gauge_topic, GAUGE_ITEM_SOC, &data, false);
+	chip->main_soc = data.intval;
+}
+
+static void oplus_monitor_update_sub_or_parallel_gauge(struct oplus_monitor *chip)
+{
+	union mms_msg_data data = { 0 };
+	int main_ma, sub_ma;
+
 	if (is_sub_gauge_topic_available(chip)) {
 		oplus_mms_get_item_data(chip->sub_gauge_topic, GAUGE_ITEM_VOL_MAX, &data, false);
 		chip->sub_vbat = data.intval;
@@ -252,7 +307,36 @@ static void oplus_monitor_update_charge_info(struct oplus_monitor *chip)
 		chip->sub_temp = data.intval;
 		oplus_mms_get_item_data(chip->sub_gauge_topic, GAUGE_ITEM_SOC, &data, false);
 		chip->sub_soc = data.intval;
+		return;
 	}
+
+	if (!chip->gauge_topic ||
+	    !oplus_gauge_connect_is_parallel_total_branch(chip->gauge_topic))
+		return;
+
+	if (!oplus_gauge_parallel_total_branch_get_ibat(chip->gauge_topic,
+							&main_ma, &sub_ma,
+							NULL, false)) {
+		chip->main_ibat = main_ma;
+		chip->sub_ibat = sub_ma;
+	}
+
+	oplus_mms_get_item_data(chip->gauge_topic, GAUGE_ITEM_SOC, &data, false);
+	chip->main_soc = data.intval;
+	chip->sub_soc = data.intval;
+}
+
+static void oplus_monitor_update_gauge_snapshot(struct oplus_monitor *chip)
+{
+	oplus_monitor_update_main_gauge(chip);
+	oplus_monitor_update_sub_or_parallel_gauge(chip);
+}
+
+static void oplus_monitor_update_charge_info(struct oplus_monitor *chip)
+{
+	oplus_monitor_update_common_votes(chip);
+	oplus_monitor_update_path_online(chip);
+	oplus_monitor_update_gauge_snapshot(chip);
 }
 
 static bool oplus_monitor_all_topic_is_ready(struct oplus_monitor *chip)
@@ -311,10 +395,11 @@ static void oplus_monitor_charge_info_update_work(struct work_struct *work)
 	 */
 	if (oplus_monitor_all_topic_is_ready(chip))
 		oplus_chg_track_comm_monitor(chip);
-	if (is_main_gauge_topic_available(chip) && is_sub_gauge_topic_available(chip))
+	if (oplus_monitor_parallel_main_sub_ready(chip))
 		index += snprintf(sub_batt_info + index, MAX_SUB_BATT_INFO - index,
-			"main_sub[%d %d %d %d]",
-			chip->main_ibat, chip->main_soc, chip->sub_ibat, chip->sub_soc);
+				  "main_sub[%d %d %d %d]",
+				  chip->main_ibat, chip->main_soc, chip->sub_ibat,
+				  chip->sub_soc);
 
 	printk(KERN_INFO "OPLUS_CHG[oplus_charge_info]: "
 		"BATTERY[%d %d %d %d %d %d %d %d %d %d %d 0x%x %d], "

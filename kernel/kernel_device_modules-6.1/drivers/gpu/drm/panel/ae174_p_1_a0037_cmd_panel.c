@@ -152,11 +152,11 @@ static enum PANEL_ES inline get_panel_es_ver(void)
         case 5:
             panel_es_ver = ES_PVT;
             break;
-    case 6:
+    case 7:
             panel_es_ver = ES_PVT2;
             break;
         default:
-            panel_es_ver = ES_DVT;
+            panel_es_ver = ES_PVT2;
     }
     return panel_es_ver;
 }
