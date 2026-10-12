@@ -124,7 +124,7 @@ static int register_scheduler_vendor_hooks(void)
 	REGISTER_TRACE_RVH(android_rvh_find_lowest_rq, android_rvh_find_lowest_rq_handler);
 #endif
 
-#ifndef CONFIG_MTK_SCHED_FAST_LOAD_TRACKING
+#ifdef CONFIG_OPLUS_SYSTEM_KERNEL_QCOM
 	REGISTER_TRACE_RVH(android_rvh_schedule, android_rvh_schedule_handler);
 #endif
 	REGISTER_TRACE_RVH(android_vh_scheduler_tick, android_vh_scheduler_tick_handler);

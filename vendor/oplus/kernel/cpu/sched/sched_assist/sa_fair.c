@@ -588,7 +588,7 @@ retry:
 		spare_cap = oplus_capacity_spare_of(cpu, task);
 		/* Avoid task always been choosed to prime+ cpu who have highest capacity on low-end platform */
 		if (global_lowend_plat_opt && global_less_prime_cpu_arch) {
-			if ((topology_physical_package_id(cpu) == start_cls) && (spare_cap > subopt_max_spare_cap)) {
+			if ((topology_cluster_id(cpu) == start_cls) && (spare_cap > subopt_max_spare_cap)) {
 				subopt_max_spare_cap = spare_cap;
 				max_subopt_cpu = cpu;
 			}
